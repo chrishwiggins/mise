@@ -122,8 +122,11 @@ fi
 
 echo "Parsing clipboard for calendar events..."
 
-# Build the prompt
-prompt="Parse the following text and generate a bash script that creates calendar events.
+# Build the prompt. A heredoc, not a double-quoted string: a bare double
+# quote in this prose once closed the string early and emptied the prompt
+# (2026-12-03). Here quotes are literal; only \$ and backticks need a backslash.
+prompt=$(cat <<PBCAL_PROMPT
+Parse the following text and generate a bash script that creates calendar events.
 
 === MODE ===
 $mode_instruction
@@ -133,13 +136,18 @@ $verbose_instruction
 === TOOL SIGNATURE ===
 CRITICAL: Argument order is strict. The 4th argument is ALWAYS attendees, NOT location.
 
-./gcal-invite-advanced $subcommand <title> <when> <duration_min> <attendees> [description] [location]
+cal_event $subcommand <title> <when> <duration_min> <attendees> [description] [location]
+
+cal_event is a shell function defined for you at the top of the script.
+It runs gcal-invite-advanced with these arguments, logs to
+/tmp/calparse.urls and /tmp/calparse.err, and records whether the event
+was created. NEVER call gcal-invite-advanced directly.
 
 Arguments:
 1. title - Event title string
-2. when - Date/time like \"2025-12-06 11:00am\" or \"today 2pm\"
+2. when - Date/time like "2025-12-06 11:00am" or "today 2pm"
 3. duration_min - Duration in minutes (integer)
-4. attendees - Comma-separated emails OR empty string \"\" for solo - NEVER location here!
+4. attendees - Comma-separated emails OR empty string "" for solo - NEVER location here!
 5. description - Optional
 6. location - Optional
 
@@ -159,14 +167,18 @@ Output ONLY the raw bash script between these markers. NO markdown, NO code fenc
 The script must:
 1. Start with #!/bin/bash
 2. Back up old files to /tmp/calparse-old.dir/TIMESTAMP.dir
-3. cd ${GCAL_INVITE_DIR}
-4. Clear /tmp/calparse.urls and /tmp/calparse.err
-5. Run gcal-invite-advanced for each event, appending to .urls and .err
-6. Echo what was created after each event
-7. End with summary message
+3. Clear /tmp/calparse.urls and /tmp/calparse.err
+4. Call cal_event once for each event to create
+5. For each event-like item in the text that you deliberately do NOT
+   schedule (for example a window with no start time), call
+   cal_skip "<date and what>: <reason>" once
+6. Do NOT echo any per-event line or any summary. A summary computed
+   from what actually ran is appended to the script automatically.
 
 === TEXT TO PARSE ===
-$input"
+$input
+PBCAL_PROMPT
+)
 
 # Unset parent IDE / Agent detection vars to prevent child Claude conflicts
 for var in $(env | grep -oE '^(CLAUDE|VSCODE)[A-Z_]*'); do unset "$var"; done
@@ -216,6 +228,11 @@ rmdir "$claude_cwd" 2>/dev/null
 
 # Extract the bash script between delimiters, strip any markdown code fences
 script=$(echo "$raw_output" | awk '/<<<CALPARSE_START>>>/{found=1; next} /<<<CALPARSE_END>>>/{found=0} found' | grep -v '^```')
+# Haiku sometimes drops the markers but still returns a clean script
+# (seen 2026-11-25); accept that when the output starts with a shebang.
+if [ -z "$script" ] && [ "$(echo "$raw_output" | head -1)" = '#!/bin/bash' ]; then
+    script=$(echo "$raw_output" | grep -v '^```')
+fi
 
 if [ -z "$script" ]; then
     # A blocking hook makes claude exit 0 and print its refusal, which otherwise
@@ -235,8 +252,38 @@ if [ -z "$script" ]; then
     exit 1
 fi
 
+# The summary must describe what the script DID, so it is computed at run
+# time from recorded results, never written by the model (which once
+# printed "no start time given" beside an event that had one). The model
+# calls cal_event and cal_skip; this header defines them and the footer
+# reports them. Any summary echo the model wrote anyway is dropped.
+gcal_tool="${GCAL_INVITE_DIR}/gcal-invite-advanced"
+header='#!/bin/bash
+# --- added by pbcal: records results for the run-time summary ---
+cal_ok=(); cal_fail=(); cal_skipped=()
+cal_event() {
+  "$CAL_TOOL" "$@" 2>>/tmp/calparse.err | tee -a /tmp/calparse.urls
+  local rc=${PIPESTATUS[0]} label="$3: $2"
+  if [ "$rc" -eq 0 ]; then cal_ok+=("$label")
+  else cal_fail+=("$label (exit $rc)"); echo "FAILED: $label (exit $rc)"; fi
+}
+cal_skip() { cal_skipped+=("$1"); }
+# --- end pbcal header ---'
+header="$header
+CAL_TOOL=$(printf '%q' "$gcal_tool")"
+footer='# --- added by pbcal: summary of what this run actually did ---
+echo "Summary: ${#cal_ok[@]} created, ${#cal_fail[@]} failed, ${#cal_skipped[@]} not scheduled."
+for x in "${cal_ok[@]}"; do echo "  created: $x"; done
+for x in "${cal_fail[@]}"; do echo "  FAILED: $x"; done
+for x in "${cal_skipped[@]}"; do echo "  not scheduled: $x"; done
+echo "Log: /tmp/calparse.urls, errors: /tmp/calparse.err"'
+body=$(echo "$script" | grep -v '^#!' | grep -v -E '^[[:space:]]*echo[[:space:]]+["'\'']?Summary')
+if echo "$body" | grep -v '^[[:space:]]*#' | grep -q 'gcal-invite-advanced'; then
+    echo "Warning: generated script calls gcal-invite-advanced directly; those events are missing from the summary" >&2
+fi
+
 # Write to file
-echo "$script" > /tmp/calparse.sh
+printf '%s\n%s\n%s\n' "$header" "$body" "$footer" > /tmp/calparse.sh
 chmod +x /tmp/calparse.sh
 
 echo "Generated /tmp/calparse.sh"
