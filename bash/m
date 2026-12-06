@@ -2705,8 +2705,11 @@ MULTI-ACCOUNT EXAMPLES
 
     m h,g i                               Inbox for hackNY AND personal, one after another
     m h,g,cu meets                        Zoom/Meet links across 3 accounts in one command
-    (Comma-list runs the same command once per account, in order. Read-only
-    actions only, e.g. i/out/q/urls/meets; send/reply/trash refuse to fan out.)
+    m all q "acme.com"                    Search every account
+    m all q "acme.com" 3                  Pick from a menu of each account's #3
+    (A listing runs once per account, in order. A message number asks which
+     account, then runs there only, whatever the verb. A verb that changes
+     mail is refused without a number.)
 
 ADVANCED WORKFLOWS
     m q "is:unread" 1-3 -p               Peek at first 3 unread emails
@@ -2921,8 +2924,8 @@ while (( i < ${#args[@]} )); do
     elif [[ -z "$account" ]] && (( i == 0 )) && [[ "$arg" == "all" ]] && [[ -z "${ACCTS[all]:-}" ]]; then
         # `m all q foo`: every known account, via the same fan-out as the
         # comma list. Only as the FIRST argv token, so `all` stays usable as
-        # a query word elsewhere (`m q all`). Mutating verbs are refused by
-        # the fan-out guard below.
+        # a query word elsewhere (`m q all`). A message number brings up a
+        # menu of accounts; a mutating verb without one is refused (below).
         multi_accounts=()
         while IFS= read -r _ma; do multi_accounts+=("$_ma"); done \
             < <(_ordered_accounts --unique)
@@ -2942,7 +2945,9 @@ while (( i < ${#args[@]} )); do
         done
         unset _ma
         multi_account_index=$i
-    elif [[ -z "$account" ]] && [[ -n "${ACCTS[$arg]:-}" ]]; then
+    elif [[ -z "$account" ]] && (( multi_account_index < 0 )) && [[ -n "${ACCTS[$arg]:-}" ]]; then
+        # Not after `all` or a comma list: each per-account rerun already has
+        # its account, so `j` in `m all q j 3` is the query there, and here too.
         account="$arg"
     elif [[ "$arg" == -[a-zA-Z]*[a-zA-Z0-9]* ]] && [[ "$arg" != --* ]] && (( ${#arg} > 2 )) && [[ "$arg" != *:* ]]; then
         # Single-dash MULTI-character token, e.g. `-urls-tag` for `--urls-tag`.
@@ -3095,18 +3100,218 @@ fi
 # like today; this block only fires when multi_accounts was populated by
 # the comma-list branch in the parsing loop above, and it always exits
 # before reaching the single-account code.
+#
+# A message NUMBER does not fan out (Chris, 2026-12-06): every account has its
+# own #3, so `m all q foo 3` shows each account's #3 in a menu and runs the
+# command, verb included, on the one picked.
+
+# Read $action/$rest and set:
+#   MT_VERB    what is done to the message ("" = just read or list)
+#   MT_TOKENS  the message numbers named (empty = no single target, so a listing)
+#   MT_LIST    m arguments, after the account, that print the matching listing
+# The number rules mirror the single-account handlers below.
+_multi_target() {
+    MT_VERB=""; MT_TOKENS=(); MT_LIST=()
+    local idx_re='^[0-9]+([,-][0-9]+)*$' bare_re='^[0-9]{1,3}(,[0-9]{1,3})*$'
+    local tok k one=0 peek=0 save_att=0 count=0 all_bare=1 before=0 paged=0 words
+
+    # A final pp2 or later asks for a page, not a message (pp1 does not).
+    for tok in "${rest[@]+"${rest[@]}"}"; do
+        if [[ "$tok" =~ ^pp([0-9]+)$ ]]; then paged=$(( 10#${BASH_REMATCH[1]} > 1 ))
+        elif [[ "$tok" =~ $idx_re || "$tok" =~ ^(-p|--peek|-x|--headers|-A|--save-attachments-only|--open-attachments|-S|--save|-t|--text)$ ]] \
+             || [[ " $ACTIONS_PASSTHRU urls unsub otp-add grep peek " == *" $tok "* ]]; then paged=0
+        fi
+        [[ "$tok" == -A || "$tok" == --save-attachments-only ]] && save_att=1
+    done
+
+    case "$action" in
+        i|q|sent)
+            (( paged )) && return 0
+            if [[ "$action" == sent ]]; then
+                parse_action_args literal-q sent "reply reply-all fwd forward draft peek urls" \
+                    "${rest[@]+"${rest[@]}"}"
+            else
+                words="$ACTIONS_PASSTHRU urls unsub otp otp-add grep"
+                (( save_att )) && words="${words/ open / }"
+                parse_action_args positional-q "$action" "$words" "${rest[@]+"${rest[@]}"}"
+            fi
+            MT_VERB="$PA_ACTION_WORD"
+            ;;
+        draft|reply|reply-all|fwd|sfwd|sreply|sreply-all|open|trash|archive|unarchive|thread|read|unread|urls|unsub|otp-add|pdf)
+            MT_VERB="$action"
+            (( paged )) && return 0
+            [[ "$action" == draft ]] && return 0   # composes a new one; no index
+            PA_ACTION_WORD=""; PA_QUERY=""; PA_QUERY_INDEX=-1
+            PA_REMAINING=("${rest[@]+"${rest[@]}"}")
+            ;;
+        *) return 0 ;;
+    esac
+    [[ "$MT_VERB" == e ]] && MT_VERB=archive
+
+    for (( k = 0; k < ${#PA_REMAINING[@]}; k++ )); do
+        tok="${PA_REMAINING[k]}"
+        (( k == PA_QUERY_INDEX )) && continue
+        # `q foo 3 grep 5`: what follows the verb belongs to the verb.
+        if [[ -n "$PA_ACTION_WORD" && "$tok" == "$PA_ACTION_WORD" ]]; then
+            # `q foo fwd 3` would act on #1 with a stray 3; do not guess.
+            if (( ! before )) && [[ "$MT_VERB" != grep && "${PA_REMAINING[k+1]:-}" =~ $idx_re ]]; then
+                log_error "put the message number before '$tok': ... ${PA_REMAINING[k+1]} $tok"
+                exit 1
+            fi
+            break
+        fi
+        case "$tok" in
+            -n|--count)
+                if [[ "${PA_REMAINING[k+1]:-}" =~ ^[0-9]+$ ]]; then
+                    k=$((k + 1)); count=$(( 10#${PA_REMAINING[k]} ))
+                fi ;;
+            -S|--save)
+                one=1
+                if [[ -n "${PA_REMAINING[k+1]:-}" && "${PA_REMAINING[k+1]}" != -* ]]; then k=$((k + 1)); fi ;;
+            -a|--attach|-e|-F|--outbox|--after) k=$((k + 1)) ;;
+            -p|--peek)  one=1; peek=1 ;;
+            -x|--headers|-t|--text|-A|--save-attachments-only|--open-attachments) one=1 ;;
+            *) if [[ "$tok" =~ $idx_re ]]; then
+                   before=1; MT_TOKENS+=("$tok")
+                   [[ "$tok" =~ $bare_re ]] || all_bare=0
+               fi ;;
+        esac
+    done
+
+    # No number: a read flag or a one-message verb means #1. The verbs that
+    # change mail in bulk get no default; the caller refuses them.
+    if (( ${#MT_TOKENS[@]} == 0 )); then
+        case "$MT_VERB" in
+            "") if (( one )); then MT_TOKENS=(1); fi ;;
+            trash|archive|unarchive|read|unread|pdf|otp|grep) ;;
+            *) MT_TOKENS=(1) ;;
+        esac
+    elif [[ -z "$MT_VERB" ]] && (( ! all_bare && ! one )); then
+        MT_TOKENS=()                              # a bare range still lists
+    elif [[ -z "$PA_ACTION_WORD" && "$MT_VERB" =~ ^(urls|unsub|otp-add|open|thread)$ ]]; then
+        MT_TOKENS=("${MT_TOKENS[0]}")             # later numbers are the verb's own
+    elif (( all_bare && ! peek )) && { [[ -z "$MT_VERB" ]] || _is_single_target_action "$MT_VERB"; }; then
+        MT_TOKENS=("${MT_TOKENS[-1]}")            # `!! 4`: the last number wins
+    fi
+    (( ${#MT_TOKENS[@]} )) || return 0
+
+    if [[ "$action" == sent || "$MT_VERB" =~ ^(sfwd|sreply|sreply-all)$ ]]; then MT_LIST=(out)
+    elif [[ -z "$PA_QUERY" ]]; then MT_LIST=(i)
+    fi
+    [[ -n "$PA_QUERY" ]] && MT_LIST+=(q "$PA_QUERY")
+    (( all_mail_flag )) && MT_LIST+=(--all)
+    (( spam_mail_flag )) && MT_LIST+=(--spam)
+    (( important_filter )) && [[ -z "$MT_VERB" ]] && MT_LIST+=(-i)
+    # Whole pages, so the backend's saved ids match the ones the verb asks for.
+    for k in $(printf '%s\n' "${MT_TOKENS[@]}" | tr ',-' '\n\n'); do
+        (( 10#$k > count )) && count=$((10#$k))
+    done
+    (( count > M_PAGE_SIZE )) && MT_LIST+=(-n $(( (count + M_PAGE_SIZE - 1) / M_PAGE_SIZE * M_PAGE_SIZE )))
+    return 0
+}
+
+# Is row number $1 named by MT_TOKENS?
+_multi_wants() {
+    local t part
+    for t in "${MT_TOKENS[@]}"; do
+        for part in ${t//,/ }; do
+            (( 10#$1 >= 10#${part%%-*} && 10#$1 <= 10#${part##*-} )) && return 0
+        done
+    done
+    return 1
+}
+
+# Show each account's message(s) MT_TOKENS and set MT_PICK to the chosen alias.
+# $1 is 1 when the verb changes or answers mail.
+_multi_pick() {
+    local changes="$1" dir a line rows n what ans failed=() found=()
+    local row_re='^ *([0-9]+)\.(.*)$'
+    MT_PICK=""
+    what="message ${MT_TOKENS[*]}"
+    # A verb that changes mail is shown the live rows, never a saved listing.
+    (( changes || no_cache )) && MT_LIST+=(-N)
+    dir="$(mktemp -d)"
+    log_info "looking for $what in ${#multi_accounts[@]} accounts..." >&2
+    for a in "${multi_accounts[@]}"; do
+        # The alarm stops one account's stuck sign-in from blocking the menu.
+        ( /usr/bin/perl -e 'alarm shift; exec @ARGV' 60 "$0" "$a" "${MT_LIST[@]}" \
+              >"$dir/$a.out" 2>"$dir/$a.err" </dev/null || : >"$dir/$a.failed" ) 2>/dev/null &
+    done
+    wait
+    for a in "${multi_accounts[@]}"; do
+        if [[ -e "$dir/$a.failed" ]]; then failed+=("$a"); continue; fi
+        rows=""
+        while IFS= read -r line; do
+            [[ "$line" =~ $row_re ]] || continue
+            n="${BASH_REMATCH[1]}"; line="${BASH_REMATCH[2]}"
+            _multi_wants "$n" || continue
+            [[ "${MT_TOKENS[*]}" =~ ^[0-9]+$ ]] || line="$n.$line"
+            [[ -n "$rows" ]] && rows+=$'\n'"          "
+            rows+="$line"
+        done <"$dir/$a.out"
+        if [[ -n "$rows" ]]; then
+            found+=("$a")
+            printf '%2d) %-5s %s\n' "${#found[@]}" "$a" "$rows" >>"$dir/menu"
+        fi
+    done
+    (( ${#failed[@]} )) && log_warn "could not list: ${failed[*]}" >&2
+    if (( ${#found[@]} == 0 )); then
+        rm -rf "$dir"
+        log_error "no $what found in: ${multi_accounts[*]}"
+        exit 1
+    fi
+    cat "$dir/menu" >&2
+    rm -rf "$dir"
+    # One candidate needs no question, unless it is about to be changed or an
+    # account that failed might have held another.
+    if (( ${#found[@]} == 1 && ! changes && ${#failed[@]} == 0 )); then
+        MT_PICK="${found[0]}"; return 0
+    fi
+    if [[ ! -t 0 || ! -r /dev/tty ]]; then
+        log_error "$what differs by account; type one of these in place of '${args[multi_account_index]}': ${found[*]}"
+        exit 2
+    fi
+    while :; do
+        read -r -p "${MT_VERB:+$MT_VERB }which? [1-${#found[@]}, q] " ans </dev/tty || ans=q
+        case "$ans" in
+            q|Q|"") echo "Nothing done." >&2; exit 1 ;;
+        esac
+        if [[ "$ans" =~ ^[0-9]{1,3}$ ]] && (( 10#$ans >= 1 && 10#$ans <= ${#found[@]} )); then
+            MT_PICK="${found[10#$ans-1]}"; return 0
+        fi
+        # The alias itself is as good as its number.
+        for a in "${found[@]}"; do
+            if [[ "$a" == "$ans" ]]; then MT_PICK="$a"; return 0; fi
+        done
+    done
+}
+
 if (( ${#multi_accounts[@]} > 0 )); then
+    _multi_target
     # Mutating/destructive actions must not silently fan out to N mailboxes
     # from one typed command, since that is a plausible real mistake (send,
     # reply, or trash fired at every account because the user habitually
-    # types a multi-account alias), not a feature. Read-only actions are fine.
-    case "$action" in
-        send|c|draft|reply|reply-all|fwd|sfwd|sreply|sreply-all|trash|archive|unarchive|read|unread)
-            log_error "multi-account (${multi_accounts[*]}) is for read-only actions."
-            echo "  '$action' mutates/sends mail; run it once per account instead." >&2
-            exit 1
+    # types a multi-account alias), not a feature. With a message number they
+    # go through the menu; without one they are refused. MT_VERB covers the
+    # `q foo 3 trash` spelling, where $action is only `q`; until 2026-12-06
+    # this guard did not see that verb.
+    _mt_changes=0
+    case "${MT_VERB:-$action}" in
+        send|c|draft|reply|reply-all|fwd|forward|sfwd|sreply|sreply-all|trash|archive|unarchive|read|unread)
+            _mt_changes=1
+            if (( ${#MT_TOKENS[@]} == 0 )); then
+                log_error "multi-account (${multi_accounts[*]}) is for read-only actions."
+                echo "  '${MT_VERB:-$action}' mutates/sends mail; give a message number, or run it once per account." >&2
+                exit 1
+            fi
             ;;
     esac
+    if (( ${#MT_TOKENS[@]} > 0 )); then
+        _multi_pick "$_mt_changes"
+        args[multi_account_index]="$MT_PICK"
+        log_info "m ${args[*]}" >&2
+        exec "$0" "${args[@]}"
+    fi
 
     worst_exit=0
     for _acct in "${multi_accounts[@]}"; do
