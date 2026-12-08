@@ -7,6 +7,7 @@ Usage:
     gcal-list 2                        Show full details of event #2 (today)
     gcal-list +3                       Events 3 days from now
     gcal-list -1                       Yesterday's events
+    gcal-list +1 --days 5              Five days of events, starting tomorrow
     gcal-list +1 3                     Show details of tomorrow's event #3
     gcal-list move 3 2pm               Move event #3 to 2:00 PM
     gcal-list +1 move 3 noon           Move tomorrow's event #3 to noon
@@ -545,6 +546,8 @@ commands:
   desc N -a "text"          Append to event #N's description
 
 arguments:
+  --days N                  List N days (1-31) starting at offset, in one run. Listing
+                            only: not with --all or a command.
   offset                    Day offset from today, SIGNED: +3, -1. A bare number
                             means event #N to show, NOT a day offset. Default: today.
 
@@ -569,6 +572,22 @@ def main():
         while flag in argv:
             argv.remove(flag)
             all_accounts = True
+
+    # Only as the last two arguments after an optional offset, so a description
+    # that happens to contain "--days" is never taken for the flag.
+    at = 1 if argv and re.match(r"^[+-]\d+$", argv[0]) else 0
+    if argv[at:at + 1] == ["--days"]:
+        tail = argv[at + 1:]
+        if all_accounts or len(tail) != 1 or not re.match(r"^\d+$", tail[0]) or not 1 <= int(tail[0]) <= 31:
+            print("usage: gcal-list [offset] --days N   (N from 1 to 31, not with --all)",
+                  file=sys.stderr)
+            sys.exit(1)
+        first = date.today() + timedelta(days=int(argv[0]) if at else 0)
+        service = get_calendar_service()
+        for i in range(int(tail[0])):
+            target_date = first + timedelta(days=i)
+            display_events(fetch_events(service, target_date), target_date)
+        return
 
     if not argv:
         offset = 0
