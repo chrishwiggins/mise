@@ -1,0 +1,273 @@
+#!/usr/bin/env python3.11
+"""critic: adversarial review of code or a paper by an open-weight model.
+
+usage: critic FILE [FILE ...]
+
+  foo.py, foo.R, foo.js ...   reviewed as code, one call per file
+  foo.pdf, foo.tex, foo.md    reviewed as a paper, all files in one call
+
+Steps, each asked before it happens:
+  1. suggestions from the 2026-12-11 bake-off, each [Y/n]
+     (rules file, numbers to check against, omission question,
+     larger answer cap, a free second opinion from the laptop model)
+  2. a dry run that prints the cost estimate
+  3. [y/N] to send to Cloudflare Workers AI (gpt-oss-120b), free up
+     to 10,000 neurons a day; the ledger refuses past 9,000
+  4. the laptop run, if you said yes to it
+
+The review lands in ./critic-<stem>-<yyyymmdd-HHMM>.md.
+
+The engine is aux/critic/critic.py in this repo; set CRITIC_PY to use
+another copy. Private settings (Cloudflare account id, extra deny
+patterns) go in ~/.config/critic/config; see the engine's --help.
+
+The defaults come from a bake-off on 2026-12-10/11 against code and
+a paper with planted errors: hosted gpt-oss-120b found 4 of 6 code
+bugs and 3 of 4 paper errors; laptop gpt-oss:20b found 4 of 6 code
+bugs and 0 of 4 paper errors.
+"""
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+CRITIC_PY = Path(os.environ.get(
+    "CRITIC_PY",
+    Path(__file__).resolve().parent.parent / "aux" / "critic" / "critic.py"))
+PY = "/usr/local/bin/python3.11"
+PDFTOTEXT = "/opt/homebrew/bin/pdftotext"
+LOCAL_MODEL = "gpt-oss:20b"
+FREE = 10000
+
+CODE = {".py", ".r", ".jl", ".js", ".ts", ".c", ".h", ".cc", ".cpp", ".go",
+        ".rs", ".java", ".sh", ".m", ".sql", ".scala", ".rb", ".pl", ".lua"}
+PAPER = {".pdf", ".tex", ".md", ".txt", ".rst"}
+RULES_NAMES = ["critic-context.md", "critic-rules.md"]
+
+OMISSION_Q = """Besides your other findings, compare the text with the
+results files. List every result in those files that the text does not
+report, and every number in the text that does not match them. Say
+which file and line each one comes from."""
+
+
+def ask(q, default_yes=True):
+    hint = "[Y/n]" if default_yes else "[y/N]"
+    try:
+        a = input(f"{q} {hint} ").strip().lower()
+    except EOFError:
+        print()
+        a = ""
+    if not a:
+        return default_yes
+    return a.startswith("y")
+
+
+def die(msg, code=1):
+    print(f"critic: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def git_root(p):
+    r = subprocess.run(["git", "-C", str(p), "rev-parse", "--show-toplevel"],
+                       capture_output=True, text=True)
+    return Path(r.stdout.strip()) if r.returncode == 0 else None
+
+
+def find_rules(first):
+    dirs = [Path.cwd(), first.parent]
+    g = git_root(first.parent)
+    if g:
+        dirs.append(g)
+    for d in dirs:
+        for n in RULES_NAMES:
+            if (d / n).is_file():
+                return d / n
+    return None
+
+
+def pdf_to_text(pdf, work):
+    out = work / (pdf.stem + ".txt")
+    r = subprocess.run([PDFTOTEXT, "-layout", str(pdf), str(out)],
+                       capture_output=True, text=True)
+    if r.returncode != 0 or not out.exists() or out.stat().st_size < 200:
+        die(f"could not get text out of {pdf} (pdftotext: {r.stderr.strip()})")
+    print(f"  {pdf.name}: {len(out.read_text(errors='replace').split())} words of text")
+    return out
+
+
+def est_tokens(p):
+    return len(p.read_text(errors="replace")) // 4
+
+
+def have_local():
+    if not shutil.which("ollama"):
+        return False
+    r = subprocess.run(["ollama", "list"], capture_output=True, text=True)
+    return LOCAL_MODEL in r.stdout
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    if not CRITIC_PY.is_file():
+        die(f"engine not found: {CRITIC_PY} (set CRITIC_PY)")
+    files = [Path(a).resolve() for a in args]
+    for f in files:
+        if not f.is_file():
+            die(f"no such file: {f}")
+    exts = {f.suffix.lower() for f in files}
+    if exts <= CODE:
+        kind = "code"
+    elif exts <= PAPER:
+        kind = "paper"
+    else:
+        die("give either code files or paper files (.pdf .tex .md .txt), not a mix,"
+            f" and nothing else; got {' '.join(sorted(exts))}")
+
+    work = Path(tempfile.mkdtemp(prefix="critic-"))
+    stamp = time.strftime("%Y%m%d-%H%M")
+    stem = files[0].stem
+    out = Path.cwd() / f"critic-{stem}-{stamp}.md"
+    out_local = Path.cwd() / f"critic-{stem}-{stamp}-local.md"
+
+    material = []
+    for f in files:
+        material.append(pdf_to_text(f, work) if f.suffix.lower() == ".pdf" else f)
+
+    extra = []           # options passed to critic.py
+    context = []
+    print(f"\ncritic: {kind} review of {len(files)} file(s). Suggestions first.\n")
+
+    # 1. rules file
+    rules = find_rules(files[0])
+    if rules:
+        if ask(f"Use {rules} as the rules file (what must never happen)?"):
+            context.append(rules)
+    else:
+        print("  No rules file found. In the bake-off a one-paragraph rules file"
+              "\n  (\"policies.py must never read true means\") preceded the leak catch.")
+        if ask("Write critic-context.md here now (opens vi)?"):
+            rf = Path.cwd() / "critic-context.md"
+            rf.write_text("What this is, and what must never happen in it:\n\n- \n")
+            subprocess.run(["vi", str(rf)])
+            if rf.read_text().strip() and rf.read_text().strip() != "What this is, and what must never happen in it:\n\n-":
+                context.append(rf)
+
+    # 2. paper: numbers to check against, and the omission question
+    question = None
+    if kind == "paper":
+        print("\n  The wrong count in the bake-off was caught by checking the text"
+              "\n  against the results file sent with it.")
+        if ask("Add files with the numbers the paper reports (results, tables, logs)?"):
+            raw = input("  paths, space separated: ").split()
+            for r in raw:
+                p = Path(os.path.expanduser(r)).resolve()
+                if p.is_file():
+                    material.append(pdf_to_text(p, work) if p.suffix.lower() == ".pdf" else p)
+                else:
+                    print(f"  skipped (no such file): {r}")
+        if len(material) > len(files):
+            print("\n  Every model missed a result deleted from the text: they review"
+                  "\n  what is there, not what is missing.")
+            if ask("Ask it outright which results the text leaves out?"):
+                question = work / "question.md"
+                question.write_text(OMISSION_Q)
+        extra.append("--group")
+
+    # 3. answer cap
+    biggest = max(est_tokens(m) for m in material)
+    # the omission question makes answers longer: a test review with it
+    # stopped at the 4000 cap on a 3700-token input (2026-12-11)
+    if (biggest > 3000 or question is not None
+            or (kind == "paper" and sum(est_tokens(m) for m in material) > 6000)):
+        print("\n  Long inputs, or the omission question, can hit the 4000-token"
+              "\n  answer cap; a cut-off review loses its last findings.")
+        if ask("Raise the answer cap to 6000 tokens (about 100 more neurons per call)?"):
+            extra += ["--max-tokens", "6000"]
+
+    # 4. laptop second opinion (code only)
+    local = False
+    if kind == "code" and have_local():
+        mins = 10 * len(files)
+        print(f"\n  Hosted caught 4 of 6 planted bugs, the laptop {LOCAL_MODEL} caught"
+              "\n  4 of 6, together 5 of 6.")
+        local = ask(f"Also run {LOCAL_MODEL} on this Mac after the hosted run"
+                    f" (free, about {mins} min, keep the lid open)?")
+
+    base = [PY, "-I", str(CRITIC_PY), "--kind", kind, "--think", "low"]
+    for c in context:
+        base += ["--context", str(c)]
+    if question:
+        base += ["--question", str(question)]
+    base += extra
+    mats = [str(m) for m in material]
+
+    # dry run: the estimate
+    print("\nEstimate (nothing is sent yet):")
+    dry = subprocess.run(base + ["--backend", "cloudflare", "--dry-run",
+                                 "--out", str(out)] + mats,
+                         capture_output=True, text=True)
+    print(dry.stdout + dry.stderr)
+    if dry.returncode != 0:
+        die("dry run failed; nothing sent")
+    m = re.findall(r"neurons: about (\d+) at most; used today \(UTC\) per ledger (\d+)",
+                   dry.stdout)
+    need = sum(int(a) for a, _ in m) if m else 0
+    used = int(m[0][1]) if m else 0
+    over = max(0, used + need - FREE)
+    cost = "free" if over == 0 else f"about {over * 0.011 / 1000 * 100:.2f} cents over the free 10,000"
+    print(f"About {need} neurons; {used} used today (UTC). Cost: {cost}."
+          "\nThe free allowance resets at 19:00 New York time.")
+    print("Sending puts the file text on Cloudflare's servers.")
+
+    # With piped answers a shifted prompt can turn a "y" meant for a
+    # suggestion into a yes here; that sent a real review on 2026-12-11.
+    # So off a terminal, sending also needs CRITIC_ALLOW_PIPE=1.
+    if not sys.stdin.isatty() and os.environ.get("CRITIC_ALLOW_PIPE") != "1":
+        print("Send to Cloudflare now? (stdin is not a terminal; not sending."
+              " Set CRITIC_ALLOW_PIPE=1 to allow.)")
+        try:
+            input()
+        except EOFError:
+            pass
+        hosted = False
+    else:
+        hosted = ask("Send to Cloudflare now?", default_yes=False)
+    status = 0
+    if hosted:
+        cmd = base + ["--backend", "cloudflare", "--yes", "--out", str(out)]
+        if over:
+            cmd += ["--max-cents", f"{over * 0.011 / 1000 * 100 + 0.5:.2f}"]
+        r = subprocess.run(cmd + mats)
+        status = r.returncode
+        if out.exists():
+            print(f"\nreview: {out}")
+    if local:
+        if not hosted and not ask(f"Run {LOCAL_MODEL} on this Mac anyway?"):
+            local = False
+    if local:
+        r = subprocess.run(["/usr/bin/caffeinate", "-i"] + base +
+                           ["--backend", "ollama", "--model", LOCAL_MODEL,
+                            "--out", str(out_local)] + mats)
+        subprocess.run(["ollama", "stop", LOCAL_MODEL], capture_output=True)
+        status = status or r.returncode
+        if out_local.exists():
+            print(f"\nlaptop review: {out_local}")
+    if not hosted and not local:
+        print("Nothing sent.")
+    print("Each finding is a model's claim: check it against the code or source.")
+    return status
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("\ncritic: stopped; nothing more sent.")
+        sys.exit(130)
