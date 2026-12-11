@@ -1,0 +1,71 @@
+#!/usr/bin/env python3.11
+"""Reprice pi's logged token usage at other models' list prices.
+
+Reads ~/.pi/agent/sessions, totals input, output and cache-read tokens, and
+prints what the same token mix would cost per model. Assumes the same cache hit
+rate on every model, which is untested. Prices are dollars per million tokens
+(input, output, cache read) as seen on OpenRouter 2026-11-06; DeepSeek's row is
+its own endpoint, and other endpoints differ.
+
+Requires the pi coding agent, which writes the session logs read here.
+"""
+import json
+import sys
+from pathlib import Path
+
+SESSIONS = Path.home() / ".pi" / "agent" / "sessions"
+
+PRICES = {
+    "glm-5.3": (0.0699, 1.4, 0.0689),
+    "qwen-27b": (0.15, 1.875, 0.0375),
+    "glm-5.3-flash": (0.15, 0.5, 0.03),
+    "mimo-pro": (0.435, 0.87, 0.0036),
+    "deepseek-flash": (0.022, 0.4, 0.004),
+}
+
+
+def totals(root=SESSIONS):
+    """Return (file count, {model: [records, input, output, cache_read, dollars]})."""
+    files = sorted(root.rglob("*.jsonl"))
+    models = {}
+    for path in files:
+        for line in path.read_text(errors="replace").splitlines():
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            message = row.get("message") if isinstance(row, dict) else None
+            usage = message.get("usage") if isinstance(message, dict) else None
+            if not usage:
+                continue
+            m = models.setdefault(message.get("model"), [0, 0, 0, 0, 0.0])
+            m[0] += 1
+            m[1] += usage["input"]
+            m[2] += usage["output"]
+            m[3] += usage["cacheRead"]
+            m[4] += (usage.get("cost") or {}).get("total", 0)
+    return len(files), models
+
+
+def main():
+    model = sys.argv[1] if len(sys.argv) > 1 else "z-ai/glm-5.3"
+    files, models = totals()
+    print(f"{files} session files")
+    for name, m in models.items():
+        print(f"  {name}: {m[0]} records, ${m[4]:.4f} logged")
+    if model not in models:
+        sys.exit(f"no usage records for {model}")
+    _, tok_in, tok_out, tok_cache, dollars = models[model]
+    print(f"repricing {model} only (the base row below must be that model's price)")
+    print(f"input {tok_in:,}  output {tok_out:,}  cache read {tok_cache:,}")
+    print(f"cache share of tokens: {tok_cache / (tok_in + tok_out + tok_cache):.1%}")
+    print(f"logged cost: ${dollars:.4f}")
+    base = None
+    for name, (p_in, p_out, p_cache) in PRICES.items():
+        cost = (tok_in * p_in + tok_out * p_out + tok_cache * p_cache) / 1e6
+        base = base or cost
+        print(f"{name:16} ${cost:7.3f}  {1 - cost / base:4.0%} off")
+
+
+if __name__ == "__main__":
+    main()
