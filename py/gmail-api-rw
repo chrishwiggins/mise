@@ -4599,6 +4599,52 @@ def _otp_email_for_slug(slug):
     return info.get("email") if isinstance(info, dict) else info
 
 
+_OTP_SEEN_KEEP = 50
+
+
+def _otp_seen_path():
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    return Path(base) / "m" / "otp-seen.tsv"
+
+
+def _otp_seen_before(code, internal_ms):
+    """Epoch seconds when this exact code from this exact mail was first shown,
+    or None if it is new. Records it either way. The file holds only a hash of
+    (code, mail time), never the code. Any file error means "new": the warning
+    is a hint, and must never stop the code from printing."""
+    import hashlib
+    key = hashlib.sha256(f"{code}\t{internal_ms}".encode()).hexdigest()[:16]
+    path = _otp_seen_path()
+    rows = []
+    try:
+        rows = [ln.split("\t") for ln in path.read_text().splitlines() if "\t" in ln]
+    except OSError:
+        pass
+    first = next((float(t) for k, t in rows if k == key), None)
+    if first is None:
+        rows.append([key, str(int(time.time()))])
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("".join(f"{k}\t{t}\n" for k, t in rows[-_OTP_SEEN_KEEP:]))
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    return first
+
+
+def _otp_warn_not_new(first_shown):
+    """Yellow warning on stderr, printed ABOVE the code so the code line stays
+    clean to select and copy."""
+    ago = int(time.time() - first_shown)
+    when = f"{ago} s" if ago < 120 else f"{ago // 60} min"
+    msg = (f"⚠️  NOT NEW: same code you were shown {when} ago "
+           f"(first at {time.strftime('%H:%M:%S', time.localtime(first_shown))}); "
+           f"no newer code mail has arrived")
+    if sys.stderr.isatty():
+        msg = f"\033[1;33m{msg}\033[0m"
+    print(msg, file=sys.stderr, flush=True)
+
+
 def _otp_emit(result, raw, internal_ms, account_email, copy_clip=True):
     """Print the code (stdout) plus provenance (stderr); return the exit status."""
     import subprocess
@@ -4607,7 +4653,10 @@ def _otp_emit(result, raw, internal_ms, account_email, copy_clip=True):
     where = (f"from {sender}, {age} min ago, account {_otp_slug_for_email(account_email)}"
              if age is not None else f"from {sender}")
     if result.code:
-        print(result.code)
+        first_shown = _otp_seen_before(result.code, internal_ms)
+        if first_shown is not None:
+            _otp_warn_not_new(first_shown)
+        print(result.code, flush=True)
         if copy_clip:
             try:
                 subprocess.run(["pbcopy"], input=result.code.encode(), check=True)
