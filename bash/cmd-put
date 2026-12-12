@@ -25,7 +25,9 @@
 #
 # RUN ONCE: a script with a receipt refuses to run if its receipt already has a
 # "=== start" line (exit 3), so a command pasted into a second window cannot
-# post or send twice. FORCE=1 bash /tmp/cmd/NR-SLUG.sh overrides.
+# post or send twice. FORCE=1 bash /tmp/cmd/NR-SLUG.sh overrides. A run that
+# printed exactly "nothing posted" or "nothing sent" (declined at its prompt)
+# does not count, so it can simply be run again.
 #
 # Prints, on success, the script path, the editable text path (if any), the
 # receipt path, and the `bash <path>` line to hand Chris.
@@ -122,7 +124,10 @@ fi
         echo "__rcpt=$rcpt"
         # Run once: a receipt with a start line means this script already ran. 2026-10-09: 145 was run in
         # two windows two minutes apart and a student got four Slack posts twice. FORCE=1 overrides.
-        echo 'if [ -f "$__rcpt" ] && /usr/bin/grep -q "^=== start" "$__rcpt" && [ "${FORCE:-}" != 1 ]; then'
+        # A run whose body printed exactly "nothing posted" or "nothing sent" after its last start line
+        # was declined at the prompt, so it does not count (2026-12-10: a run answered N needed FORCE=1).
+        echo 'if [ -f "$__rcpt" ] && /usr/bin/grep -q "^=== start" "$__rcpt" && [ "${FORCE:-}" != 1 ] \'
+        echo '   && ! /usr/bin/awk '"'"'/^=== start/{d=0} /^nothing (posted|sent)$/{d=1} END{exit !d}'"'"' "$__rcpt"; then'
         echo '    echo "REFUSED: $0 already ran ($(/usr/bin/grep "^=== start" "$__rcpt" | tail -1)). To run it again anyway: FORCE=1 bash $0" >&2'
         echo '    exit 3'
         echo 'fi'

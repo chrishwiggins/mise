@@ -20,5 +20,16 @@ out3=$(FORCE=1 bash "$script" 2>&1); rc3=$?
 n=$(/usr/bin/grep -c '^=== start' "$CMD_OUT_DIR"/1-once-test.out)
 [ "$n" = 2 ] || { echo "FAIL expected 2 start lines in receipt, got $n"; fail=1; }
 
+# A run declined at its prompt ("nothing posted") does not block the next run;
+# once a later run goes through, the guard refuses again.
+printf 'if [ "${ANS:-n}" = y ]; then echo done-posting; else echo "nothing posted"; fi\n' > "$T/body2.sh"
+s2=$(/Users/wiggins/mise/bash/cmd-put decline-test "$T/body2.sh" | /usr/bin/awk '/^run it:/{print $NF}')
+d1=$(ANS=n bash "$s2" 2>&1); rd1=$?
+[ $rd1 = 0 ] && echo "$d1" | /usr/bin/grep -q 'nothing posted' || { echo "FAIL declined run rc=$rd1: $d1"; fail=1; }
+d2=$(ANS=y bash "$s2" 2>&1); rd2=$?
+[ $rd2 = 0 ] && echo "$d2" | /usr/bin/grep -q done-posting || { echo "FAIL run after a decline was refused rc=$rd2: $d2"; fail=1; }
+d3=$(ANS=y bash "$s2" 2>&1); rd3=$?
+[ $rd3 = 3 ] && echo "$d3" | /usr/bin/grep -q REFUSED || { echo "FAIL run after a real post not refused rc=$rd3: $d3"; fail=1; }
+
 /bin/rm -rf "$T"
 [ $fail = 0 ] && echo "PASS test-cmd-put-run-once" || exit 1
