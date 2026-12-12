@@ -4557,7 +4557,25 @@ def render_unsub_commands(options, sender, eml_writer=None):
 # $PASSCODE_CORPUS (dat/eml + dat/labels.tsv) after a y/typed-label confirm.
 
 _OTP_DEFAULT_ACCOUNTS = ("g", "gv", "u")
-_OTP_DEFAULT_WITHIN_MIN = 15
+_OTP_DEFAULT_WITHIN_S = 15 * 60
+
+
+def _otp_window_seconds(text):
+    """--within value to seconds: bare number = seconds; 90s, 10m, 2h allowed.
+    Returns None when it does not parse."""
+    import re
+    m_ = re.fullmatch(r"\s*(\d+)\s*([smh]?)\s*", str(text or "").lower())
+    if not m_:
+        return None
+    return int(m_.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600}[m_.group(2)]
+
+
+def _otp_window_label(seconds):
+    if seconds % 3600 == 0:
+        return f"{seconds // 3600} h"
+    if seconds % 60 == 0:
+        return f"{seconds // 60} min"
+    return f"{seconds} s"
 # after:<epoch seconds> is prepended at search time so only in-window mail is fetched.
 _OTP_QUERY = ('(code OR passcode OR passcodes OR verification OR '
               '"one-time" OR OTP OR "security code" OR "sign in" OR "log in" OR 2FA)')
@@ -4736,10 +4754,10 @@ def _otp_scan_account(args, email_addr, cutoff_ms):
     return found
 
 
-def do_otp_newest(args, account_emails, within_min, copy_clip=True):
+def do_otp_newest(args, account_emails, within_s, copy_clip=True):
     """otp with no index: newest confidently-read code across accounts."""
     from concurrent.futures import ThreadPoolExecutor
-    cutoff_ms = (time.time() - within_min * 60) * 1000
+    cutoff_ms = (time.time() - within_s) * 1000
     found, searched, failed = [], [], []
     with ThreadPoolExecutor(max_workers=max(1, len(account_emails))) as pool:
         results = list(pool.map(lambda e: _otp_scan_account(args, e, cutoff_ms),
@@ -4771,7 +4789,7 @@ def do_otp_newest(args, account_emails, within_min, copy_clip=True):
         skipped.append(f"{_otp_slug_for_email(login_hint)}: {_otp_sender(raw)}: "
                        f"{subject[:60]}")
     _report_skipped()
-    scope = f"accounts {','.join(searched) or 'none'}, last {within_min} min"
+    scope = f"accounts {','.join(searched) or 'none'}, last {_otp_window_label(within_s)}"
     if failed:
         scope += f"; could not open {','.join(failed)}"
     if first_ambiguous:
@@ -6581,16 +6599,20 @@ def main():
                 print("", file=sys.stderr)
     elif mode in ("otp", "otp-add"):
         # otp: passcode only on stdout; otp-add: grow the labeled corpus.
-        # --within MIN and --no-copy are otp's own flags, pulled out before the
+        # --within SECS and --no-copy are otp's own flags, pulled out before the
         # shared parser (which does not know them). -w is --web elsewhere.
+        # --within: bare number = seconds; 90s, 10m, 2h also accepted.
         mode_rest = [a for a in rest if a != mode]
-        within, copy_clip, kept = _OTP_DEFAULT_WITHIN_MIN, True, []
+        within, copy_clip, kept = _OTP_DEFAULT_WITHIN_S, True, []
         it = iter(mode_rest)
         for a in it:
-            if a == "--within":
-                within = int(next(it, _OTP_DEFAULT_WITHIN_MIN))
-            elif a.startswith("--within="):
-                within = int(a.split("=", 1)[1])
+            if a == "--within" or a.startswith("--within="):
+                val = a.split("=", 1)[1] if "=" in a else next(it, "")
+                within = _otp_window_seconds(val)
+                if not within:
+                    print(f"🛑 --within wants seconds or 90s/10m/2h, got {val!r}.",
+                          file=sys.stderr)
+                    sys.exit(2)
             elif a == "--no-copy":
                 copy_clip = False
             else:

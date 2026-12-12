@@ -40,4 +40,9 @@ check("file mode 600", oct(os.stat(g._otp_seen_path()).st_mode & 0o777) == "0o60
 os.chmod(os.path.dirname(g._otp_seen_path()), 0o500)
 rc, out, err = run("9999999", 4000)
 check("unwritable cache still prints code", out == "9999999\n" and rc == 0)
+for text, want in (("600", 600), ("90s", 90), ("10m", 600), ("2h", 7200),
+                   ("10M", 600), ("", None), ("ten", None), ("5d", None), ("-5", None)):
+    check(f"--within {text!r} -> {want}", g._otp_window_seconds(text) == want)
+check("label 900 s reads 15 min", g._otp_window_label(900) == "15 min")
+check("label 90 s reads 90 s", g._otp_window_label(90) == "90 s")
 sys.exit(fails)

@@ -2727,6 +2727,7 @@ ADVANCED WORKFLOWS
     m q shapiro 7 urls 2                  Open the 2nd URL in message #7 directly (no menu)
     m 3 unsub                            Print unsubscribe commands for message #3 (never sends/fires)
     m otp                                Passcode from the newest code mail (g, gv, u; last 15 min), copied
+    m gv otp --within 600                Same, gv only, last 600 s (also 90s, 10m, 2h)
     m gv 2 otp                           Passcode from gv message #2 only (stdout is just the code)
     m gv 2 otp-add                       Save gv #2 to $PASSCODE_CORPUS with a confirmed label
     m h meets                            Scan cached list for Zoom/Meet links, pick one to open
@@ -4712,7 +4713,8 @@ case "$action" in
         ;;
     otp|otp-add)
         # otp: print ONLY the passcode (stdout) from message N, or with no index
-        # from the newest passcode mail of the last 15 min (-w MIN), and pbcopy
+        # from the newest passcode mail of the last 15 min (--within SECS, or
+        # 90s/10m/2h; -w is --web, not the window), and pbcopy
         # it. With no account it searches g, gv and u. otp-add: save message N
         # to the $PASSCODE_CORPUS training set with a confirmed label. Both are
         # read-only on the mailbox.
