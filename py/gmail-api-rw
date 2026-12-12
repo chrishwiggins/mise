@@ -4365,6 +4365,18 @@ _UNSUB_BODY_MARKERS = ("unsubscribe", "optout", "opt-out", "opt_out",
                        "emailpreferences", "manage-preferences",
                        "manage_preferences")
 
+# Mail relayed by a Google Group carries the GROUP's List-Unsubscribe (and a
+# group footer link). Acting on it leaves the group (c@hackNY.org), never the
+# newsletter. Chris, 2026-12-11: never offer it. Such options are dropped, and
+# the newsletter's own body links are used instead.
+_GROUP_UNSUB_HOSTS = ("groups.google.com", "googlegroups.com")
+
+
+def _is_group_unsub(uri):
+    """True when an unsubscribe URI targets a Google Group, not the sender."""
+    low = (uri or "").lower()
+    return any(h in low for h in _GROUP_UNSUB_HOSTS)
+
 
 def parse_unsubscribe(headers, body_urls_with_anchors):
     """Rank a message's unsubscribe options. PURE: no network, no send.
@@ -4377,7 +4389,8 @@ def parse_unsubscribe(headers, body_urls_with_anchors):
         https: entry supports a one-click POST). Lookups are case-insensitive.
       body_urls_with_anchors -- [(url, anchor_or_None), ...] as returned by
         _extract_message_urls_with_anchors. Only consulted as a FALLBACK when
-        no List-Unsubscribe header exists.
+        no usable List-Unsubscribe entry exists. Google Group entries
+        (_is_group_unsub) are never returned, from headers or body.
 
     Returns a ranked list of option dicts, best channel first:
         {"channel": "https"|"mailto"|"body", "url_or_addr": str,
@@ -4407,7 +4420,7 @@ def parse_unsubscribe(headers, body_urls_with_anchors):
         # Each entry is wrapped in <...>; split on commas OUTSIDE the brackets.
         for m in re.finditer(r"<([^>]*)>", lu):
             uri = m.group(1).strip()
-            if not uri:
+            if not uri or _is_group_unsub(uri):
                 continue
             low = uri.lower()
             if low.startswith("https://") or low.startswith("http://"):
@@ -4430,15 +4443,16 @@ def parse_unsubscribe(headers, body_urls_with_anchors):
         ranked.append({"channel": "mailto", "url_or_addr": addr,
                        "one_click": False, "source": "header"})
 
-    # 4. FALLBACK: no List-Unsubscribe header at all -> scrape a body link whose
-    # anchor text or URL names an unsubscribe/opt-out affordance. Labeled
-    # unverified; never produced when a header path exists.
-    if not lu:
+    # 4. FALLBACK: no usable List-Unsubscribe header (none at all, or only a
+    # Google Group's) -> scrape a body link whose anchor text or URL names an
+    # unsubscribe/opt-out affordance. Labeled unverified; never produced when
+    # a sender header path exists. Group footer links are skipped too.
+    if not ranked:
         seen = set()
         for url, anchor in (body_urls_with_anchors or []):
             hay = f"{url or ''} {anchor or ''}".lower()
             if any(mark in hay for mark in _UNSUB_BODY_MARKERS):
-                if url and url not in seen:
+                if url and url not in seen and not _is_group_unsub(url):
                     seen.add(url)
                     ranked.append({"channel": "body", "url_or_addr": url,
                                    "one_click": False, "source": "body"})
@@ -4825,8 +4839,16 @@ def do_unsub(service, index, count, query, account=None):
     print(f"From:    {sender}", file=sys.stderr)
     print(f"Subject: {subject}", file=sys.stderr)
 
+    via_group = _is_group_unsub(headers.get("List-Unsubscribe", ""))
+    if via_group:
+        print("Via a Google Group: the group's unsubscribe is hidden (it would "
+              "leave the group); these are the sender's own links.",
+              file=sys.stderr)
+
     if not options:
-        print("No unsubscribe option found in headers or body.", file=sys.stderr)
+        print("No unsubscribe option found in headers or body"
+              + (" (other than the group's)." if via_group else "."),
+              file=sys.stderr)
         return
 
     rows = render_unsub_commands(options, sender)
@@ -6485,22 +6507,29 @@ def main():
         do_urls(service, msg_index, args.count, query, account=login_hint,
                 url_index=url_index, display=display_mode)
     elif mode == "unsub":
-        # Read ONE message and PRINT its unsubscribe options. Same single-index
-        # resolution as do_get/do_urls. Never sends, never fires a request past
-        # fetching the message. `--scan` (an inbox sweep) is a SEPARATE later
-        # phase and is not implemented here; a bare `unsub` with no index
-        # defaults to message #1 rather than erroring ugly.
+        # PRINT the unsubscribe options of each selected message (`unsub 3`,
+        # `unsub 1,2,4-6`). Same index resolution as do_get/do_urls. Never
+        # sends, never fires a request past fetching the message. Every index
+        # gets its own menu; until 2026-12-11 only indices[0] was used and the
+        # rest were dropped without a word. A bare `unsub` means message #1.
         mode_rest = [a for a in rest if a != mode]
         indices, filtered_rest = collect_indices(mode_rest)
         args = parse_list_get_args(filtered_rest)
-        msg_index = indices[0] if indices else 1
+        if not indices:
+            indices = [1]
         service, login_hint = _authenticated_service(args, "gmail-readonly")
         query = args.query
         if sent_mode:
             query = f"in:sent {query}" if query else "in:sent"
         elif not query:
             query = "in:inbox"
-        do_unsub(service, msg_index, args.count, query, account=login_hint)
+        for _k, msg_index in enumerate(indices, 1):
+            if len(indices) > 1:
+                print(f"{'=' * 8} [{_k}/{len(indices)}] message #{msg_index} "
+                      f"{'=' * 8}", file=sys.stderr)
+            do_unsub(service, msg_index, args.count, query, account=login_hint)
+            if len(indices) > 1:
+                print("", file=sys.stderr)
     elif mode in ("otp", "otp-add"):
         # otp: passcode only on stdout; otp-add: grow the labeled corpus.
         # --within MIN and --no-copy are otp's own flags, pulled out before the

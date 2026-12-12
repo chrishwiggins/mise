@@ -2434,6 +2434,9 @@ parse_action_args() {
 ACTIONS_SHORT="i out sent q d x urls unsub otp otp-add meets scheduled"
 # filters: list / `filters rm N` delete standing Gmail filters (settings token)
 ACTIONS_SHORT="$ACTIONS_SHORT filters"
+# unsubscribe: spelled-out alias for unsub, normalized at the capture point.
+# Only the top-level verb slot knows it, so `m q unsubscribe` still searches.
+ACTIONS_SHORT="$ACTIONS_SHORT unsubscribe"
 ACTIONS_SEND="send c"
 # `e` is a bare ALIAS for `archive`, matching Gmail's keyboard shortcut (e =
 # archive). It is only RECOGNIZED here (and in the i|q handler's action_words);
@@ -2549,6 +2552,8 @@ MESSAGE ACTIONS
     unarchive INDEX                 Un-archive: add back to inbox (indexes archived mail)
     m INDEX                         Archive message (short syntax)
     read/unread INDEX               Mark read/unread
+    unsub INDEX[,INDEX...]          Print each message's unsubscribe commands
+                                    (alias: unsubscribe; never sends or fires)
 
 SENT MESSAGE ACTIONS
     sfwd INDEX RECIPIENT            Forward a SENT message
@@ -2913,6 +2918,7 @@ while (( i < ${#args[@]} )); do
     elif [[ -z "$action" ]] && [[ " $ACTIONS_SHORT $ACTIONS_SEND $ACTIONS_PASSTHRU " == *" $arg "* ]]; then
         action="$arg"
         raw_action_token="$arg"
+        [[ "$action" == "unsubscribe" ]] && action="unsub"
         # `e` -> `archive` (Gmail's archive shortcut). Normalize here, at the
         # single top-level capture point, so the dispatch case, the
         # multi-account guard, and the ppN pagination guards all key off the
