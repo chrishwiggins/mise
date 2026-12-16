@@ -132,7 +132,7 @@ autocmd TextChanged,TextChangedI,CursorHold,InsertLeave <buffer> silent! update
 autocmd FocusLost <buffer> silent! update
 if line('$') == 1 && getline(1) == ''
     call setline(1, strftime('%H:%M:%S '))
-elseif getline('$') !~ '^\d\d:\d\d:\d\d '
+elseif getline('$') !~ '^\d\d:\d\d:\d\d\s*$'
     call append('$', strftime('%H:%M:%S '))
 endif
 normal! G$
