@@ -4,11 +4,20 @@
 #                            prj project SLUG (slug or alias, as in prj)
 #        mtg - [name]        the same with no project, in ~/mtg; bare mtg is
 #                            mtg - meeting
+#        mtg --cwd [name]    the same with the current directory as the
+#                            project dir, as if a slug had resolved to it
+#                            (no prj lookup)
+#        mtg -c, --resume    reopen the meeting whose dir is the current
+#                            directory (it must hold stream.txt), ended or
+#                            not, and go on with its stream, notes and
+#                            directives
 #        mtg -e SLUG [name]  end it from outside (same as typing ciao inside);
-#                            mtg -e - [name] for one with no project
+#                            mtg -e - [name] for one with no project,
+#                            mtg -e --cwd [name] for one started with --cwd
 #        mtg -l [SLUG]       list meeting dirs (of SLUG, or of ~/mtg)
 # The meeting lives in <project dir>/mtg/yyyy-mm-dd (or yyyy-mm-dd-name),
-# with -v2, -v3... once a meeting of that name has ended today. The ask
+# with -v2, -v3... once a meeting of that name has ended today; -c is the
+# only form that reopens an ended meeting. The ask
 # column runs claude in the project dir, so its CLAUDE.md and memory apply;
 # the notes agent also gets the project's context files and its last three
 # meetings' notes. A SLUG prj does not know is an error, so that a typo
@@ -339,16 +348,37 @@ end=
 [ "$1" = -e ] && { end=1; shift; }
 case $1 in
     /*) dir=${1%/} ;;            # absolute meeting dir (how the columns re-enter)
+    -c|--resume)
+        # the one form that reopens an ended meeting: the cwd is its dir
+        if [ -n "$end" ]; then
+            echo "🛑 mtg: -e does not take $1; to end the meeting here: mtg -e \"\$PWD\"" >&2
+            exit 1
+        fi
+        if [ ! -f "$PWD/stream.txt" ]; then
+            echo "🛑 mtg: $1 reopens the meeting whose dir is the current directory," >&2
+            echo "   so it must be run inside a meeting dir that holds stream.txt;" >&2
+            echo "   $PWD has no stream.txt." >&2
+            exit 1
+        fi
+        dir=${PWD%/} ;;
     *)  if [ -z "$1" ] || [ "$1" = - ]; then             # no project
             name=$(clean_name "$2")
             base=${MTG_HOME%/}/$(date +%Y-%m-%d)-${name:-meeting}
         else
-            p=$(slug_dir "$1" "mtg ${end:+-e }- $(clean_name "$1")") || exit 1
+            if [ "$1" = --cwd ]; then        # the cwd is the project dir
+                p=$PWD
+            elif [ "${1#-}" != "$1" ]; then
+                echo "🛑 mtg: unknown option '$1' (mtg --help for usage)" >&2
+                exit 1
+            else
+                p=$(slug_dir "$1" "mtg ${end:+-e }- $(clean_name "$1")") || exit 1
+            fi
             name=$(clean_name "$2")
             base=${p%/}/mtg/$(date +%Y-%m-%d)${name:+-$name}
         fi
-        # an ended meeting (no .mtg/ left) is never reopened: take the
-        # first of base, base-v2, base-v3... that is live, unfinished, or new
+        # an ended meeting (no .mtg/ left) is never reopened (only -c does
+        # that): take the first of base, base-v2, base-v3... that is live,
+        # unfinished, or new
         dir=$base n=1
         while [ -d "$dir" ] && [ ! -d "$dir/.mtg" ] &&
               ! tmux has-session -t "=$(session_of "$dir")" 2>/dev/null; do
