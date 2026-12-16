@@ -235,7 +235,12 @@ EOF
             echo '=== STREAM ===';        cat stream.txt 2>/dev/null
             echo '=== CHAT ===';          cat .mtg/chat.txt 2>/dev/null
             echo '=== DIRECTIVES ===';    cat directives.md 2>/dev/null
+            # prep only when this meeting has words of its own: with an empty
+            # stream the model cannot tell the prep is for another meeting
+            # and writes its agenda up as notes
             for p in /tmp/b.md /tmp/q.md /tmp/s.md; do
+                sed 's/^[0-9:]* *//' stream.txt directives.md 2>/dev/null |
+                    grep -q '[[:alnum:]]' || break
                 [ -n "$(find "$p" -mtime -1 2>/dev/null)" ] || continue
                 echo "=== PREP $p ==="; cat "$p"
             done
