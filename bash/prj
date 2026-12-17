@@ -1,12 +1,16 @@
 #!/opt/homebrew/bin/bash
-# prj - Project context launcher for iTerm2 + Claude Code
+# prj - Project context launcher for iTerm2 + Claude Code / agy
 #
 # Usage:
 #   prj                          List all projects
 #   prj <slug> [prompt...]        Launch project (2-tab iTerm window)
+#   prj --agy <slug> [prompt...]  Launch project with agy instead of claude (-agy also works)
+#   prj -open <slug> [prompt...]  Launch with the best open-weight agent (pi)
+#   prj -open=NAME <slug>         Same, with a named open agent
+#   prj --agents [all]            List open agents, cloud and local
 #   prj -new <slug> <dir> <color>  Register a new project
 #   prj -rm <slug>               Remove a project
-#   prj -edit <slug> [field=val]  Update a project field
+#   prj -edit <slug> [field=val]  Update a project field (dir, color, slug, agent)
 #   prj -ls <slug>                List sessions for a project
 #   prj -alias <alias> <slug>     Create a short alias for a project
 #   prj -unalias <alias>          Remove an alias
@@ -163,15 +167,20 @@ else:
         except Exception:
             return '--'
 
-    items = sorted(db.items(), key=sort_key, reverse=True)
-    print('{:<2s}{:<16s} {:<12s} {:<14s} {}'.format('', 'Slug', 'Color', 'Last used', 'Directory'))
-    print('-' * 72)
+    items = sorted(
+        ((k, v) for k, v in db.items() if k != '_aliases' and isinstance(v, dict) and 'dir' in v),
+        key=sort_key,
+        reverse=True,
+    )
+    print('{:<2s}{:<16s} {:<7s} {:<12s} {:<14s} {}'.format('', 'Slug', 'Agent', 'Color', 'Last used', 'Directory'))
+    print('-' * 80)
     for slug, entry in items:
         d = entry.get('dir', '?')
         c = entry.get('color', '?')
+        a = entry.get('agent', 'claude')
         sk = sort_key((slug, entry))
         marker = '* ' if slug in open_slugs else '  '
-        print('{}{:<16s} {:<12s} {:<14s} {}'.format(marker, slug, c, fmt_recency(sk), d))
+        print('{}{:<16s} {:<7s} {:<12s} {:<14s} {}'.format(marker, slug, a, c, fmt_recency(sk), d))
     if open_slugs:
         print()
         print('* = currently open in iTerm')
@@ -275,18 +284,24 @@ _prj_window_ttys() {
   " 2>/dev/null
 }
 
-_claude_alive_in_window() {
-  # 0 if window id $1 has a tab running claude with cwd $2, else 1.
-  # Claude Code renames its tab (glyph + topic) as soon as it starts, so
-  # the "prj:<slug> [claude]" title only proves liveness before launch;
+_agent_alive_in_window() {
+  # 0 if window id $1 has a tab running $3 (claude|agy|open) with cwd $2, else 1.
+  # Claude Code / agy rename their tab as soon as they start, so the
+  # "prj:<slug> [<agent>]" title only proves liveness before launch;
   # the process is the evidence afterwards.
-  local win_id="$1" dir="$2" tty pid cwd
+  local win_id="$1" dir="$2" agent="${3:-claude}" tty pid cwd
+  local proc_re='(^| |/)claude( |$)'
+  if [[ "$agent" == "agy" ]]; then
+    proc_re='(^| |/)agy( |$)'
+  elif [[ "$agent" == "open" ]]; then
+    proc_re='(^| |/)pi( |$)'
+  fi
   dir=$(cd "$dir" 2>/dev/null && pwd -P)
   while read -r tty; do
     [[ -z "$tty" ]] && continue
     # ps -t, not pgrep -t: pgrep here rejects every tty spelling (verified 2026-09-07)
     for pid in $(/bin/ps -t "${tty#/dev/}" -o pid=,command= 2>/dev/null \
-                 | /usr/bin/grep -E '(^| |/)claude( |$)' | /usr/bin/awk '{print $1}'); do
+                 | /usr/bin/grep -E "$proc_re" | /usr/bin/awk '{print $1}'); do
       cwd=$(/usr/sbin/lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)
       [[ -n "$cwd" && "$(cd "$cwd" 2>/dev/null && pwd -P)" == "$dir" ]] && return 0
     done
@@ -306,6 +321,206 @@ with open(db_path, 'w') as f:
     json.dump(db, f, indent=2)
     f.write('\n')
 "
+}
+
+# ── open-weight agents ─────────────────────────────────────────────
+# Every open agent is the pi coding agent (https://pi.dev) on an open-weight
+# model: hosted ones through OpenRouter, local ones through Ollama.
+#   _open_agents list          short table: named cloud picks + local models
+#   _open_agents all           the same, plus every open cloud model with tools
+#   _open_agents resolve NAME  print the pi command for NAME (empty = best)
+# NAME is a short name below, "local", an OpenRouter id or an Ollama tag.
+# ~/.config/prj/open-agents.json may override {"best": NAME, "local": TAG}.
+_open_agents() {
+  PRJ_DIR="$PRJ_DIR" python3 - "$@" <<'PY'
+import json, os, sys, time, urllib.request
+
+# Tests below: Terminal-Bench 4.1 scores as read on 2026-12-08.
+CLOUD = [
+    ("kimi", "moonshotai/kimi-k3.1-pro", "best open agent: Terminal-Bench 59.7%"),
+    ("glm", "z-ai/glm-5.3", "Terminal-Bench 41.2%"),
+    ("ergo", "amazon/ergo-1.0", "best non-Chinese: Terminal-Bench 33.9%"),
+    ("mistral", "mistralai/mistral-large-4-0", "Terminal-Bench 27.6%"),
+    ("mimo", "xiaomi/mimo-v2.6-pro", "cheap output for a large model"),
+    ("deepseek", "deepseek/deepseek-v4.1-flash-1017", "cheapest input of the large ones"),
+    ("muse", "meta/muse-spark-open", ""),
+    ("inkling", "thinkingmachines/inkling-2-small", ""),
+    ("qwen", "qwen/qwen3.8-27b", "small"),
+    ("gpt-oss", "openai/gpt-oss-120b", "small"),
+]
+THINKING = {"deepseek/deepseek-v4.1-flash-1017": "high"}
+# pi's own prompt is about 5,000 tokens without skills, and Ollama cuts a
+# longer prompt silently, so a local model needs a larger num_ctx than its 4096.
+MIN_CTX = 16384
+FEED = "https://openrouter.ai/api/v1/models"
+OLLAMA = os.environ.get("PRJ_OLLAMA_URL", "http://localhost:11434")
+CACHE = os.path.expanduser("~/.cache/prj/openrouter-models.json")
+
+
+def die(msg):
+    print("Error: " + msg, file=sys.stderr)
+    sys.exit(1)
+
+
+def settings():
+    try:
+        with open(os.path.join(os.environ["PRJ_DIR"], "open-agents.json")) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+    except ValueError as e:
+        die(f"open-agents.json does not parse: {e}")
+
+
+def feed():
+    """id -> record for open-weight cloud models with tools; None if unavailable."""
+    try:
+        fresh = time.time() - os.path.getmtime(CACHE) < 86400
+    except OSError:
+        fresh = False
+    if not fresh:
+        try:
+            with urllib.request.urlopen(FEED, timeout=15) as r:
+                body = r.read()
+            json.loads(body)["data"]
+            os.makedirs(os.path.dirname(CACHE), exist_ok=True)
+            with open(CACHE, "wb") as f:
+                f.write(body)
+        except Exception as e:
+            print(f"Warning: OpenRouter list not refreshed ({e})", file=sys.stderr)
+    try:
+        with open(CACHE) as f:
+            data = json.load(f)["data"]
+    except (OSError, ValueError, KeyError):
+        return None
+    # A Hugging Face id on the record is what marks published weights.
+    return {
+        m["id"]: m for m in data
+        if m.get("hugging_face_id") and "tools" in (m.get("supported_parameters") or [])
+        and ":" not in m["id"]
+    }
+
+
+def ollama(path, body=None):
+    data = json.dumps(body).encode() if body else None
+    with urllib.request.urlopen(OLLAMA + path, data=data, timeout=5) as r:
+        return json.load(r)
+
+
+def local():
+    """(usable, too_small) lists of (tag, GB, num_ctx); None if Ollama is down."""
+    try:
+        tags = ollama("/api/tags")["models"]
+    except Exception:
+        return None
+    usable, small = [], []
+    for m in tags:
+        info = ollama("/api/show", {"model": m["name"]})
+        if "tools" not in (info.get("capabilities") or []):
+            continue
+        ctx = 4096
+        for line in (info.get("parameters") or "").splitlines():
+            parts = line.split()
+            if parts[:1] == ["num_ctx"]:
+                ctx = int(parts[1])
+        (usable if ctx >= MIN_CTX else small).append((m["name"], m["size"] / 1e9, ctx))
+    return usable, small
+
+
+def best_local(usable):
+    want = settings().get("local")
+    names = [u[0] for u in usable]
+    if want in names:
+        return want
+    return max(usable, key=lambda u: u[1])[0] if usable else None
+
+
+def price(rec):
+    if not rec:
+        return "?"
+    p = rec["pricing"]
+    return "{:.2f} / {:.2f}".format(float(p["prompt"]) * 1e6, float(p["completion"]) * 1e6)
+
+
+def show(everything):
+    best = settings().get("best", "kimi")
+    models = feed()
+    row = "{:<2s}{:<18s} {:<37s} {:<14s} {}"
+    print("CLOUD: pi on OpenRouter, dollars per million tokens in / out")
+    print(row.format("", "Name", "Model", "Price", "Note"))
+    for name, mid, note in CLOUD:
+        if models is not None and mid not in models:
+            note = "NOT LISTED by OpenRouter now"
+        print(row.format("* " if name == best else "  ", name, mid,
+                         price((models or {}).get(mid)), note).rstrip())
+    if models is not None:
+        named = {mid for _, mid, _ in CLOUD}
+        rest = sorted(set(models) - named)
+        if everything:
+            print("\nOTHER OPEN CLOUD MODELS WITH TOOLS (use the model id as the name)")
+            for mid in rest:
+                print("  {:<56s} {}".format(mid, price(models[mid])))
+        else:
+            print(f"  ... and {len(rest)} more by model id: prj --agents all")
+
+    print("\nLOCAL: pi on Ollama, free and offline")
+    found = local()
+    if found is None:
+        print("  Ollama is not answering at " + OLLAMA)
+    else:
+        usable, small = found
+        pick = best_local(usable)
+        for tag, gb, ctx in usable:
+            print(row.format("* " if best in ("local", tag) and tag == pick else "  ",
+                             tag, f"{gb:.0f} GB, {ctx // 1024}k context", "0",
+                             "also named: local" if tag == pick else "").rstrip())
+        for tag, gb, ctx in small:
+            print(f"    not usable yet: {tag} has a {ctx // 1024}k context; pi needs "
+                  f"{MIN_CTX // 1024}k (ollama create with PARAMETER num_ctx 32768)")
+        if not usable and not small:
+            print("  no installed model supports tools")
+    print("\n* = what `prj -open <slug>` runs. Pick another: prj -open=NAME <slug>")
+
+
+def resolve(name):
+    name = name or settings().get("best", "kimi")
+    by_name = {n: mid for n, mid, _ in CLOUD}
+    if name in by_name or "/" in name:
+        mid = by_name.get(name, name)
+        models = feed()
+        if models is None:
+            print("Warning: no OpenRouter list; not checked that this is open", file=sys.stderr)
+        elif mid not in models:
+            die(f"{mid} is not an open-weight model with tools on OpenRouter "
+                "(see prj --agents all)")
+        print(f"pi --model openrouter/{mid} --thinking {THINKING.get(mid, 'medium')}")
+        return
+    found = local()
+    if found is None:
+        if name == "local" or ":" in name:
+            die(f"Ollama is not answering at {OLLAMA}")
+        die(f"no open agent named '{name}' (see prj --agents)")
+    usable, small = found
+    tag = best_local(usable) if name == "local" else name
+    if tag in [s[0] for s in small]:
+        die(f"{tag} has too small a context for pi (see prj --agents)")
+    if not tag or tag not in [u[0] for u in usable]:
+        die(f"no open agent named '{name}' (see prj --agents)")
+    # Skills and prompt templates triple the prompt; a laptop reads it slowly.
+    print(f"pi --provider ollama --model {tag} --thinking low --no-skills --no-prompt-templates")
+
+
+cmd = sys.argv[1]
+if cmd == "resolve":
+    resolve(sys.argv[2] if len(sys.argv) > 2 else "")
+else:
+    show(cmd == "all")
+PY
+}
+
+_valid_agent() {
+  # 0 if $1 is claude, agy, open or open=NAME
+  [[ "$1" == "claude" || "$1" == "agy" || "$1" == "open" || "$1" == open=?* ]]
 }
 
 # ── commands ───────────────────────────────────────────────────────
@@ -419,7 +634,7 @@ cmd_edit() {
   shift
 
   if [[ -z "$orig_slug" ]]; then
-    echo "Usage: prj -edit <slug> dir=/new/path color=newcolor slug=newslug" >&2
+    echo "Usage: prj -edit <slug> dir=/new/path color=newcolor slug=newslug agent=claude|agy|open|open=NAME" >&2
     exit 1
   fi
 
@@ -439,19 +654,26 @@ cmd_edit() {
   fi
 
   if [[ $# -eq 0 ]]; then
+    local cur_agent
+    cur_agent=$(_read_field "$slug" "agent")
     echo "Current values for '$slug':"
     echo "  dir:   $existing"
     echo "  color: $(_read_field "$slug" "color")"
+    echo "  agent: ${cur_agent:-claude}"
     echo ""
-    echo "Usage: prj -edit $slug dir=/new/path color=newcolor slug=newslug"
+    echo "Usage: prj -edit $slug dir=/new/path color=newcolor slug=newslug agent=claude|agy|open|open=NAME"
     exit 0
   fi
 
   for arg in "$@"; do
     local key="${arg%%=*}"
     local val="${arg#*=}"
-    if [[ "$key" != "dir" && "$key" != "color" && "$key" != "slug" ]]; then
-      echo "Unknown field: $key (use dir, color, or slug)" >&2
+    if [[ "$key" != "dir" && "$key" != "color" && "$key" != "slug" && "$key" != "agent" ]]; then
+      echo "Unknown field: $key (use dir, color, slug, or agent)" >&2
+      exit 1
+    fi
+    if [[ "$key" == "agent" ]] && ! _valid_agent "$val"; then
+      echo "Error: agent must be claude, agy, open or open=NAME (got '$val')" >&2
       exit 1
     fi
     if [[ "$key" == "slug" ]]; then
@@ -560,14 +782,19 @@ cmd_launch() {
   local orig_slug="$1"
   shift
   local fresh=0
-  # Strip -0 / --fresh from anywhere in remaining args (prompt or position 2)
+  local agent_override=""
+  # Strip -0 / --fresh / -agy / -claude / -open[=NAME] (one or two dashes)
+  # from anywhere in remaining args
   local -a rest=()
   for a in "$@"; do
-    if [[ "$a" == "-0" || "$a" == "--fresh" ]]; then
-      fresh=1
-    else
-      rest+=("$a")
-    fi
+    case "$a" in
+      -0|--fresh)       fresh=1 ;;
+      -agy|--agy)       agent_override="agy" ;;
+      -claude|--claude) agent_override="claude" ;;
+      -open|--open|-open=?*|--open=?*)
+                        agent_override="open${a#*open}" ;;
+      *)                rest+=("$a") ;;
+    esac
   done
   set -- "${rest[@]}"
   local initial_prompt="$*"
@@ -581,9 +808,27 @@ cmd_launch() {
   fi
 
   # Look up project
-  local dir color
+  local dir color agent
   dir=$(_read_field "$slug" "dir")
   color=$(_read_field "$slug" "color")
+  agent="$agent_override"
+  if [[ -z "$agent" ]]; then
+    agent=$(_read_field "$slug" "agent")
+  fi
+  if [[ -z "$agent" ]]; then
+    agent="claude"
+  fi
+  if ! _valid_agent "$agent"; then
+    echo "Error: unknown agent '$agent' for '$slug' (expected claude, agy, open or open=NAME)" >&2
+    exit 1
+  fi
+  # open=NAME: keep the plain word for titles and liveness, NAME for the model
+  local open_name="" open_cmd=""
+  if [[ "$agent" == open* ]]; then
+    [[ "$agent" == open=* ]] && open_name="${agent#open=}"
+    agent="open"
+    open_cmd=$(_open_agents resolve "$open_name") || exit 1
+  fi
 
   if [[ ! -d "$dir" ]]; then
     echo "Error: directory '$dir' no longer exists" >&2
@@ -592,8 +837,8 @@ cmd_launch() {
 
   # ── reuse detection: check running claude processes first ────────
   # This catches sessions that are running but not visible (minimized, other spaces, etc).
-  # Only check if not --fresh.
-  if [[ $fresh -eq 0 ]]; then
+  # Only check for claude when not --fresh.
+  if [[ "$agent" == "claude" && $fresh -eq 0 ]]; then
     local session_id_check
     session_id_check=$(_find_latest_session "$dir")
     if [[ -n "$session_id_check" ]]; then
@@ -619,72 +864,96 @@ cmd_launch() {
   existing_wins=$(_find_prj_windows "$slug")
   if [[ -n "$existing_wins" ]]; then
     reopen_win_id=$(_find_prj_window_id "prj:$slug [")
-    if [[ -n "$(_find_prj_window_id "prj:$slug [claude]")" ]] \
-       || _claude_alive_in_window "$reopen_win_id" "$dir"; then
+    if [[ -n "$(_find_prj_window_id "prj:$slug [$agent]")" ]] \
+       || _agent_alive_in_window "$reopen_win_id" "$dir" "$agent"; then
       echo "** '$slug' is already open **" >&2
+      if [[ "$agent" == "open" ]]; then
+        echo "Its open agent keeps its current model; use /model inside pi to change it" >&2
+      fi
       echo "Switching to existing windows: $existing_wins" >&2
       # Focus the first window
       local first_win="${existing_wins%% *}"
       tc focus "$first_win" 2>/dev/null
       exit 0
     fi
-    # Shell tabs survive but the claude tab is gone (closed by hand).
+    # Shell tabs survive but the agent tab is gone (closed by hand).
     # Recreate it inside that window rather than refusing to launch.
-    echo "** '$slug' shell tabs are open but the claude tab is closed; reopening it **" >&2
-  fi
-
-  # ── find latest session (unless -0/--fresh) ─────────────────────
-  local session_id=""
-  if [[ $fresh -eq 1 ]]; then
-    echo "Fresh session requested (-0/--fresh); skipping resume"
-  else
-    session_id=$(_find_latest_session "$dir")
-  fi
-  if [[ -z "$session_id" && $fresh -eq 0 ]]; then
-    echo "No existing Claude sessions found for $dir" >&2
-    printf "Start a new Claude session? [y/N] " >&2
-    read -r confirm < /dev/tty
-    if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
-      echo "Aborted." >&2
-      exit 0
-    fi
+    echo "** '$slug' shell tabs are open but the $agent tab is closed; reopening it **" >&2
   fi
 
   # ── parse color spec ────────────────────────────────────────────
   # "sage" = all tabs same color; "blue-gold" = per-tab colors
   IFS='-' read -ra colors <<< "$color"
   local num_tabs=${#colors[@]}
-  # Single color: 2 tabs (claude + shell), same color
+  # Single color: 2 tabs (agent + shell), same color
   if [[ $num_tabs -eq 1 ]]; then
     colors=("$color" "$color")
     num_tabs=2
   fi
 
-  # ── build claude command ─────────────────────────────────────────
-  local claude_cmd
-  if [[ -n "$session_id" ]]; then
-    claude_cmd="claude --resume $session_id"
-    echo "Resuming session $session_id in tab 1"
+  # ── build agent command ──────────────────────────────────────────
+  local agent_cmd
+  if [[ "$agent" == "agy" ]]; then
+    agent_cmd="agy"
+    echo "Starting agy session in tab 1"
+    if [[ -n "$initial_prompt" ]]; then
+      # Escape single quotes for AppleScript embedding
+      local escaped_prompt="${initial_prompt//\'/\'\\\'\'}"
+      agent_cmd="$agent_cmd -i '$escaped_prompt'"
+      echo "Initial prompt: $initial_prompt"
+    fi
+  elif [[ "$agent" == "open" ]]; then
+    agent_cmd="$open_cmd"
+    # -c continues this directory's latest pi session, or starts one
+    [[ $fresh -eq 0 ]] && agent_cmd="$agent_cmd -c"
+    echo "Starting open agent in tab 1: $agent_cmd"
+    if [[ -n "$initial_prompt" ]]; then
+      local escaped_prompt="${initial_prompt//\'/\'\\\'\'}"
+      agent_cmd="$agent_cmd -- '$escaped_prompt'"
+      echo "Initial prompt: $initial_prompt"
+    fi
   else
-    claude_cmd="claude"
-    echo "Starting new Claude session in tab 1"
+    # ── find latest Claude session (unless -0/--fresh) ───────────
+    local session_id=""
+    if [[ $fresh -eq 1 ]]; then
+      echo "Fresh session requested (-0/--fresh); skipping resume"
+    else
+      session_id=$(_find_latest_session "$dir")
+    fi
+    if [[ -z "$session_id" && $fresh -eq 0 ]]; then
+      echo "No existing Claude sessions found for $dir" >&2
+      printf "Start a new Claude session? [y/N] " >&2
+      read -r confirm < /dev/tty
+      if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
+        echo "Aborted." >&2
+        exit 0
+      fi
+    fi
+
+    if [[ -n "$session_id" ]]; then
+      agent_cmd="claude --resume $session_id"
+      echo "Resuming session $session_id in tab 1"
+    else
+      agent_cmd="claude"
+      echo "Starting new Claude session in tab 1"
+    fi
+    if [[ -n "$initial_prompt" ]]; then
+      # Escape single quotes for AppleScript embedding
+      local escaped_prompt="${initial_prompt//\'/\'\\\'\'}"
+      agent_cmd="$agent_cmd '$escaped_prompt'"
+      echo "Initial prompt: $initial_prompt"
+    fi
   fi
-  if [[ -n "$initial_prompt" ]]; then
-    # Escape single quotes for AppleScript embedding
-    local escaped_prompt="${initial_prompt//\'/\'\\\'\'}"
-    claude_cmd="$claude_cmd '$escaped_prompt'"
-    echo "Initial prompt: $initial_prompt"
-  fi
-  # claude_cmd is embedded in AppleScript double-quoted strings below, where
+  # agent_cmd is embedded in AppleScript double-quoted strings below, where
   # backslash and double quote are escapes; the '\'' above is a syntax error there.
-  local as_cmd="${claude_cmd//\\/\\\\}"
+  local as_cmd="${agent_cmd//\\/\\\\}"
   as_cmd="${as_cmd//\"/\\\"}"
   # Same for the cd line: shell-quote $dir, then AppleScript-escape it.
   local as_cd="cd '${dir//\'/\'\\\'\'}'"
   as_cd="${as_cd//\\/\\\\}"
   as_cd="${as_cd//\"/\\\"}"
 
-  # ── reopen claude tab in the surviving window ──────────────────
+  # ── reopen agent tab in the surviving window ────────────────────
   if [[ -n "$reopen_win_id" ]]; then
     local new_tty
     new_tty=$(osascript -e "
@@ -695,7 +964,7 @@ cmd_launch() {
         end tell
         set ns to current session of newTab
         tell ns
-          set name to \"prj:$slug [claude]\"
+          set name to \"prj:$slug [$agent]\"
           write text \"$as_cd\"
           write text \"$as_cmd\"
         end tell
@@ -703,17 +972,17 @@ cmd_launch() {
       end tell
     " 2>/dev/null)
     if [[ -z "$new_tty" ]]; then
-      echo "Error: failed to create claude tab in window $reopen_win_id" >&2
+      echo "Error: failed to create $agent tab in window $reopen_win_id" >&2
       exit 1
     fi
     tc -t "$new_tty" "${colors[0]}" 2>/dev/null
     _stamp_last_used "$slug"
-    echo "Project '$slug': claude tab reopened in existing window ($new_tty)"
+    echo "Project '$slug': $agent tab reopened in existing window ($new_tty)"
     exit 0
   fi
 
   # ── create iTerm window with N tabs ────────────────────────────
-  # Tab 1: claude. Tabs 2..N: shells.
+  # Tab 1: agent (claude or agy). Tabs 2..N: shells.
   # Build AppleScript dynamically for N tabs.
   local ascript=""
   ascript+='tell application "iTerm2"
@@ -734,7 +1003,7 @@ cmd_launch() {
   # Set titles and cd for all tabs
   ascript+="
   tell sess1
-    set name to \"prj:$slug [claude]\"
+    set name to \"prj:$slug [$agent]\"
     write text \"$as_cd\"
   end tell
 "
@@ -747,7 +1016,7 @@ cmd_launch() {
 "
   done
 
-  # Launch claude in tab 1, select it
+  # Launch agent in tab 1, select it
   ascript+="
   tell newWin
     select tab 1
@@ -791,7 +1060,7 @@ end tell
   # ── stamp last_used in DB ──────────────────────────────────────
   _stamp_last_used "$slug"
 
-  echo "Project '$slug' launched ($color)"
+  echo "Project '$slug' launched ($color, $agent)"
 }
 
 cmd_ls() {
@@ -821,7 +1090,10 @@ cmd_ls() {
   local project_dir="$CLAUDE_PROJECTS/$mangled"
 
   if [[ ! -d "$project_dir" ]]; then
-    echo "No sessions found for $slug ($dir)" >&2
+    echo "No Claude sessions found for $slug ($dir)" >&2
+    if [[ "$(_read_field "$slug" "agent")" == "agy" ]]; then
+      echo "Note: '$slug' uses agent=agy; run 'agy conversations list' to view agy conversations." >&2
+    fi
     exit 0
   fi
 
@@ -984,16 +1256,23 @@ for slug in sorted(db.keys()):
     ;;
   -h|--help)
     cat <<'EOF'
-prj - Project context launcher for iTerm2 + Claude Code
+prj - Project context launcher for iTerm2 + Claude Code / agy
 
 Usage:
   prj                            List all registered projects
   prj <slug> [prompt...]         Launch project with optional initial prompt
   prj -0 <slug> [prompt...]      Launch fresh (don't resume last session);
                                  --fresh also works; flag may go before or after slug
+  prj --agy <slug> [prompt...]   Launch with agy instead of claude (-agy also works)
+  prj --claude <slug> [prompt..] Launch with claude even if project defaults to agy
+  prj -open <slug> [prompt...]   Launch with the best open-weight agent (--open also works)
+  prj -open=NAME <slug> [prompt] Launch with one open agent: a name from --agents,
+                                 "local", an OpenRouter id or an Ollama tag
+  prj --agents [all]             List open agents, cloud and local
   prj -new <slug> <dir> <color>  Register a new project
   prj -rm <slug>                 Remove a project
-  prj -edit <slug> [field=val]   Update dir, color, or slug
+  prj -edit <slug> [field=val]   Update dir, color, slug, or agent
+                                 (claude|agy|open|open=NAME)
   prj -ls <slug>                 List sessions for a project (* = auto-resume target)
   prj -close <slug>              Close all open iTerm tabs for a project
   prj --cd-path <slug>           Print project directory (for cd-prj alias)
@@ -1001,25 +1280,30 @@ Usage:
   prj -h                         Show this help
 
 Launch behavior:
-  - Tab 1: claude --resume (most recent session for that dir, skipping
-    ids listed one per line in ~/.config/prj/noresume)
+  - Tab 1: claude --resume (default) or agy (when agent=agy or --agy)
+    (for claude, skips ids listed one per line in ~/.config/prj/noresume)
+    (for open agents, pi -c: continues this directory's last pi session)
   - Tabs 2+: shells at project dir
   - Color per tab (or all same if single color)
   - If already open: warns and switches focus instead
-  - If only shell tabs remain (claude tab closed by hand): reopens the
-    claude tab in that window, resuming the latest session
-  - Extra args after slug are passed as initial prompt to claude
+  - If only shell tabs remain (agent tab closed by hand): reopens the
+    agent tab in that window
+  - Extra args after slug are passed as initial prompt (via -i for agy)
 
 Color spec:
   sage              2 tabs, both sage
-  blue-gold         2 tabs: blue (claude), gold (shell)
-  red-white-blue    3 tabs: red (claude), white (shell2), blue (shell3)
+  blue-gold         2 tabs: blue (agent), gold (shell)
+  red-white-blue    3 tabs: red (agent), white (shell2), blue (shell3)
   Any tc color name works: green, columbia, sage, harvard, etc.
 
 Examples:
   prj -new edge ~/projects/edgeworth columbia
   prj -new france ~/trips/paris red-white-blue
   prj edge                       # launch it (resume last session)
+  prj --agy avail                # launch with agy for this session
+  prj -edit avail agent=agy      # make avail always launch with agy
+  prj -open avail                # best open-weight agent
+  prj -open=local avail          # open-weight agent on this machine
   prj harvard "debug the tests"  # launch with initial prompt message
   prj -0 harvard /help           # launch fresh with /help command
   prj -edit edge color=sage      # change to single color
@@ -1031,16 +1315,28 @@ EOF
   "")
     _list_projects | more
     ;;
-  -0|--fresh)
-    # Allow -0/--fresh before the slug: prj -0 <slug> [prompt...]
-    shift
+  -agents|--agents)
+    case "${2:-}" in
+      "")  _open_agents list ;;
+      all) _open_agents all ;;
+      *)   echo "Usage: prj --agents [all]" >&2; exit 1 ;;
+    esac
+    ;;
+  -0|--fresh|-agy|--agy|-claude|--claude|-open|--open|-open=?*|--open=?*)
+    # Allow launch flags before the slug in any order: prj -0 --agy <slug> [prompt...]
+    launch_flags=()
+    while [[ "$1" == "-0" || "$1" == "--fresh" || "$1" == "-agy" || "$1" == "--agy" || "$1" == "-claude" || "$1" == "--claude" \
+             || "$1" == "-open" || "$1" == "--open" || "$1" == -open=?* || "$1" == --open=?* ]]; do
+      launch_flags+=("$1")
+      shift
+    done
     if [[ -z "$1" ]]; then
-      echo "Usage: prj -0 <slug> [prompt...]" >&2
+      echo "Usage: prj [-0|--fresh] [--agy|--claude|--open[=NAME]] <slug> [prompt...]" >&2
       exit 1
     fi
     slug="$1"
     shift
-    cmd_launch "$slug" -0 "$@"
+    cmd_launch "$slug" "${launch_flags[@]}" "$@"
     ;;
   -*)
     echo "Unknown option: $1 (try 'prj -h')" >&2
