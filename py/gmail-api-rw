@@ -6019,6 +6019,328 @@ def _cleanup_inbox_checkpoint(output_path):
         pass
 
 
+# ---------------------------------------------------------------------------
+# Offline copy: `m offline 6h`
+# ---------------------------------------------------------------------------
+# Downloads recent mail from every account to local disk for reading with no
+# connection. Read-only: it uses only the gmail-readonly tokens. It never opens
+# a browser and never deletes a token, which is why it loads the pickle itself
+# rather than calling get_credentials: an account that cannot be opened is named
+# in the summary and the run goes on.
+OFFLINE_ROOT_DEFAULT = "~/Mail/offline"  # $M_OFFLINE_ROOT overrides
+OFFLINE_SKIP = "-category:promotions -in:spam -in:trash"
+OFFLINE_WARN_MB = 200   # warn, never refuse, above this much mail in one run
+OFFLINE_BATCH = 25      # messages per batch request; raw bodies are heavy
+OFFLINE_ROUNDS = 3      # a batch can rate-limit single items, so retry those
+OFFLINE_WORKERS = 6
+
+
+def _offline_window_seconds(token):
+    """'6h' -> 21600, '2d' -> 172800; None for anything else."""
+    m = re.fullmatch(r"([1-9][0-9]*)([hd])", token or "")
+    if not m:
+        return None
+    return int(m.group(1)) * (3600 if m.group(2) == "h" else 86400)
+
+
+def _offline_accounts(accounts, only=None):
+    """[(alias, email)], one row per mailbox, keyed by each one's shortest alias.
+
+    `accounts` is the accounts.json mapping. `only` narrows to the given aliases
+    or addresses; an unknown one is an error, since skipping it silently would
+    look like an empty mailbox.
+    """
+    canon = {}
+    for alias, info in accounts.items():
+        addr = info.get("email", "").lower()
+        if addr and (addr not in canon or len(alias) < len(canon[addr])):
+            canon[addr] = alias
+    if only is None:
+        return [(alias, addr) for addr, alias in canon.items()]
+    rows = []
+    for name in only:
+        addr = (accounts[name]["email"].lower() if name in accounts else name.lower())
+        if addr not in canon:
+            raise ValueError(name)
+        row = (canon[addr], addr)
+        if row not in rows:
+            rows.append(row)
+    return rows
+
+
+def _offline_service(addr):
+    """(service, None), or (None, reason) when the account cannot be opened."""
+    import pickle
+    from google.auth.exceptions import RefreshError
+    from google.auth.transport.requests import Request
+    token_name = "gmail-readonly-" + addr.replace("@", "-at-").replace(".", "-")
+    token_path = Path("~/.config/google-tokens").expanduser() / f"{token_name}.pickle"
+    if not token_path.exists():
+        return None, "no read-only token, needs sign-in"
+    try:
+        with open(token_path, "rb") as f:
+            creds = pickle.load(f)
+        if not creds.valid:
+            creds.refresh(Request())
+        service = build("gmail", "v1", credentials=creds, cache_discovery=False)
+        actual = service.users().getProfile(userId="me").execute().get("emailAddress", "")
+    except RefreshError:
+        return None, "token refused, needs sign-in"
+    except Exception as e:
+        return None, f"could not open: {e}"
+    if actual.lower() != addr:
+        return None, f"token is for {actual}, not this account"
+    return service, None
+
+
+def _offline_list_ids(service, query):
+    ids, page = [], None
+    while True:
+        kwargs = {"userId": "me", "q": query, "maxResults": 500}
+        if page:
+            kwargs["pageToken"] = page
+        resp = _retry_api_call(lambda: service.users().messages().list(**kwargs).execute())
+        ids.extend(m["id"] for m in resp.get("messages", []) or [])
+        page = resp.get("nextPageToken")
+        if not page:
+            return ids
+
+
+def _offline_get(service, ids, fmt, on_message):
+    """Batch-get ids, calling on_message(id, response). Returns ids still missing."""
+    pending = list(ids)
+    for attempt in range(OFFLINE_ROUNDS):
+        if not pending:
+            break
+        if attempt:
+            time.sleep(2 ** attempt)
+        missing = []
+        for start in range(0, len(pending), OFFLINE_BATCH):
+            chunk = pending[start:start + OFFLINE_BATCH]
+            got = {}
+
+            def _collect(request_id, response, exception):
+                if exception is None:
+                    got[request_id] = response
+
+            batch = service.new_batch_http_request(callback=_collect)
+            for msg_id in chunk:
+                batch.add(service.users().messages().get(userId="me", id=msg_id, format=fmt),
+                          request_id=msg_id)
+            try:
+                _retry_api_call(batch.execute)
+            except Exception as e:
+                print(f"offline: batch failed, will retry: {e}", file=sys.stderr)
+            for msg_id in chunk:
+                if msg_id in got:
+                    on_message(msg_id, got[msg_id])
+                else:
+                    missing.append(msg_id)
+        pending = missing
+    return pending
+
+
+def _offline_save(directory, msg_id, raw, internal_ms):
+    """Write one .eml, 0600, with mtime set to Gmail's internal date."""
+    path = Path(directory) / f"{msg_id}.eml"
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(raw)
+    os.utime(path, (internal_ms / 1000, internal_ms / 1000))
+    return path
+
+
+def _offline_scan_account(alias, addr, cutoff_s, run_dir, dry_run):
+    """Fetch one account. Never raises: one dead account must not sink the run."""
+    import base64
+    row = {"alias": alias, "found": 0, "fetched": 0, "failed": 0, "mb": 0.0, "error": None}
+    try:
+        service, reason = _offline_service(addr)
+        if service is None:
+            row["error"] = reason
+            return row
+        ids = _offline_list_ids(service, f"after:{cutoff_s} {OFFLINE_SKIP}")
+        meta = {}
+        missing = _offline_get(service, ids, "minimal",
+                               lambda i, r: meta.__setitem__(i, r))
+        row["failed"] += len(missing)
+        # Gmail's after: filter is the query; internalDate is the guard.
+        keep = [i for i in ids if i in meta
+                and int(meta[i].get("internalDate", 0)) >= cutoff_s * 1000]
+        row["found"] = len(keep)
+        row["mb"] = sum(int(meta[i].get("sizeEstimate", 0)) for i in keep) / 1e6
+        if dry_run or not keep:
+            return row
+        directory = Path(run_dir) / alias
+        directory.mkdir(mode=0o700)
+
+        def _write(msg_id, resp):
+            _offline_save(directory, msg_id, base64.urlsafe_b64decode(resp["raw"]),
+                          int(meta[msg_id]["internalDate"]))
+            row["fetched"] += 1
+            if row["fetched"] % 100 == 0:
+                print(f"offline: {alias} {row['fetched']}/{len(keep)}", file=sys.stderr)
+
+        row["failed"] += len(_offline_get(service, keep, "raw", _write))
+    except Exception as e:
+        row["error"] = f"stopped: {e}"
+    return row
+
+
+def _offline_read_eml(path):
+    """One digest row from a saved .eml, using no network."""
+    raw = Path(path).read_bytes()
+    msg = email.message_from_bytes(raw, policy=email.policy.default)
+
+    def _header(name):
+        try:
+            return " ".join(str(msg.get(name, "") or "").split())
+        except Exception:
+            return ""
+
+    names = []
+    for part in msg.walk():
+        try:
+            if part.get_filename():
+                names.append(part.get_filename())
+        except Exception:
+            pass
+    try:
+        body = extract_text_body(raw) or ""
+    except Exception:
+        body = ""
+    return {"id": Path(path).stem, "from": _header("From"), "to": _header("To"),
+            "subject": _header("Subject") or "(no subject)", "date": _header("Date"),
+            "attachments": names, "body": body or "(no readable text)",
+            "size": len(raw), "ms": int(Path(path).stat().st_mtime * 1000)}
+
+
+def _offline_digest(run_dir, aliases):
+    """Build manifest.json, digest.md and digest.html from the saved files only.
+
+    Bodies are escaped text, so opening the digest loads nothing remote.
+    """
+    import html as _html
+    run = Path(run_dir)
+    groups = []
+    for alias in aliases:
+        directory = run / alias
+        if directory.is_dir():
+            rows = [_offline_read_eml(p) for p in directory.glob("*.eml")]
+            rows.sort(key=lambda r: r["ms"], reverse=True)
+            if rows:
+                groups.append((alias, rows))
+
+    manifest = [{"account": alias, "id": r["id"], "date": r["date"], "from": r["from"],
+                 "subject": r["subject"], "path": f"{alias}/{r['id']}.eml", "size": r["size"]}
+                for alias, rows in groups for r in rows]
+    (run / "manifest.json").write_text(json.dumps(manifest, indent=1, ensure_ascii=False) + "\n")
+
+    md = [f"# Offline mail, {run.name}", ""]
+    page = ["<!doctype html><meta charset=utf-8>", f"<title>Offline mail {run.name}</title>",
+            "<style>body{font:15px/1.45 -apple-system,sans-serif;max-width:48em;margin:1em auto;"
+            "padding:0 1em}pre{white-space:pre-wrap;word-break:break-word;font:inherit}"
+            "article{border-top:1px solid #8888;padding-top:.5em}"
+            ".m{color:#777;font-size:13px}</style>",
+            f"<h1>Offline mail, {run.name}</h1>"]
+    for alias, rows in groups:
+        page.append(f"<p><a href='#{alias}'>{alias}</a>: {len(rows)}</p>")
+    for alias, rows in groups:
+        md += [f"## {alias} ({len(rows)})", ""]
+        page.append(f"<h2 id='{alias}'>{alias} ({len(rows)})</h2>")
+        for r in rows:
+            att = ", ".join(r["attachments"])
+            md += [f"### {r['subject']}", "", f"From: {r['from']}", f"To: {r['to']}",
+                   f"Date: {r['date']}", f"File: {alias}/{r['id']}.eml"]
+            if att:
+                md.append(f"Attachments: {att}")
+            md += ["", r["body"], ""]
+            esc = _html.escape
+            page.append(f"<article><h3>{esc(r['subject'])}</h3><p class=m>{esc(r['from'])}"
+                        f"<br>To: {esc(r['to'])}<br>{esc(r['date'])}<br>"
+                        f"<a href='{alias}/{r['id']}.eml'>open .eml</a>"
+                        + (f"<br>Attachments: {esc(att)}" if att else "")
+                        + f"</p><pre>{esc(r['body'])}</pre></article>")
+    (run / "digest.md").write_text("\n".join(md) + "\n", errors="replace")
+    (run / "digest.html").write_text("\n".join(page) + "\n", errors="replace")
+    for name in ("manifest.json", "digest.md", "digest.html"):
+        (run / name).chmod(0o600)
+    return len(manifest)
+
+
+def _offline_run_dir(root, stamp):
+    """Make a new run directory, 0700; a second run in one minute gets -2."""
+    root = Path(root).expanduser()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for n in range(1, 100):
+        path = root / (stamp if n == 1 else f"{stamp}-{n}")
+        try:
+            path.mkdir(mode=0o700)
+            return path
+        except FileExistsError:
+            continue
+    raise RuntimeError(f"too many runs named {stamp} in {root}")
+
+
+def do_offline(argv):
+    """`offline <N>h|<N>d [--dry-run] [--only a,b] [-e addr]`; exits."""
+    from concurrent.futures import ThreadPoolExecutor
+    usage = "Usage: m offline 6h  (or 2d); m u offline 6h; m offline 6h -e u,g; --dry-run"
+    dry_run, only, seconds = False, None, None
+    it = iter(argv)
+    for a in it:
+        if a == "--dry-run":
+            dry_run = True
+        elif a in ("-e", "--email", "--only"):
+            only = (only or []) + [x for x in next(it, "").split(",") if x]
+        elif seconds is None and _offline_window_seconds(a):
+            seconds = _offline_window_seconds(a)
+        else:
+            print(f"offline: did not understand '{a}'\n{usage}", file=sys.stderr)
+            sys.exit(2)
+    if seconds is None:
+        print(usage, file=sys.stderr)
+        sys.exit(2)
+    config = _load_accounts_config() or {}
+    try:
+        rows = _offline_accounts(config.get("accounts", {}), only)
+    except ValueError as e:
+        print(f"offline: unknown account '{e}'", file=sys.stderr)
+        sys.exit(2)
+    if not rows:
+        print("offline: no accounts configured", file=sys.stderr)
+        sys.exit(2)
+
+    cutoff_s = int(time.time()) - seconds
+    run_dir = None
+    if not dry_run:
+        root = os.environ.get("M_OFFLINE_ROOT") or OFFLINE_ROOT_DEFAULT
+        run_dir = _offline_run_dir(root, time.strftime("%Y-%m-%dT%H%M"))
+    with ThreadPoolExecutor(max_workers=min(OFFLINE_WORKERS, len(rows))) as pool:
+        results = list(pool.map(
+            lambda r: _offline_scan_account(r[0], r[1], cutoff_s, run_dir, dry_run), rows))
+
+    for r in results:
+        if r["error"]:
+            print(f"  {r['alias']}: skipped, {r['error']}")
+        elif dry_run:
+            print(f"  {r['alias']}: {r['found']} messages, {r['mb']:.1f} MB"
+                  + (f", {r['failed']} unreadable" if r["failed"] else ""))
+        else:
+            print(f"  {r['alias']}: fetched {r['fetched']} of {r['found']}, "
+                  f"failed {r['failed']}, {r['mb']:.1f} MB")
+    total_mb = sum(r["mb"] for r in results)
+    print(f"Total: {sum(r['found'] for r in results)} messages, {total_mb:.1f} MB"
+          + (" (dry run, nothing saved)" if dry_run else ""))
+    if total_mb > OFFLINE_WARN_MB:
+        print(f"⚠️  {total_mb:.0f} MB is above the {OFFLINE_WARN_MB} MB warning line",
+              file=sys.stderr)
+    if not dry_run:
+        _offline_digest(run_dir, [r["alias"] for r in results])
+        print(f"Digest: {run_dir}/digest.html")
+    sys.exit(1 if any(r["error"] or r["failed"] for r in results) else 0)
+
+
 def do_inbox(service, team, days, output_dir, dry_run=False, account=None, resume=False):
     """Batch-fetch emails for team members. Returns manifest dict."""
     output_path = Path(output_dir)
@@ -6313,7 +6635,7 @@ def main():
             mode = arg
             mode_index = i
             break
-        if arg in ("send", "draft", "reply", "reply-all", "fwd", "trash", "archive", "unarchive", "open", "thread", "read", "unread", "inbox", "urls", "unsub", "otp", "otp-add", "meets", "pdf"):
+        if arg in ("send", "draft", "reply", "reply-all", "fwd", "trash", "archive", "unarchive", "open", "thread", "read", "unread", "inbox", "urls", "unsub", "otp", "otp-add", "meets", "pdf", "offline"):
             mode = arg
             mode_index = i
             break
@@ -6422,6 +6744,8 @@ def main():
                    as_draft=args.draft, account=login_hint,
                    text_view=args.text)
         sys.exit(0)  # Prevent fallthrough to else block
+    elif mode == "offline":
+        do_offline(rest[1:])
     elif mode == "inbox":
         inbox_rest = [a for a in rest if a != "inbox"]
         # Prepend common flags that were before "inbox" in argv

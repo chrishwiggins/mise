@@ -2434,6 +2434,8 @@ parse_action_args() {
 ACTIONS_SHORT="i out sent q d x urls unsub otp otp-add meets scheduled"
 # filters: list / `filters rm N` delete standing Gmail filters (settings token)
 ACTIONS_SHORT="$ACTIONS_SHORT filters"
+# offline: read-only copy of recent mail to local disk (`m offline 6h`)
+ACTIONS_SHORT="$ACTIONS_SHORT offline"
 # unsubscribe: spelled-out alias for unsub, normalized at the capture point.
 # Only the top-level verb slot knows it, so `m q unsubscribe` still searches.
 ACTIONS_SHORT="$ACTIONS_SHORT unsubscribe"
@@ -2726,6 +2728,9 @@ ADVANCED WORKFLOWS
     m 3 --urls-slug                      Same menu, each URL labelled with an LLM-learned short slug
     m q shapiro 7 urls 2                  Open the 2nd URL in message #7 directly (no menu)
     m 3 unsub                            Print unsubscribe commands for message #3 (never sends/fires)
+    m offline 6h                         Copy the last 6 hours (or 2d) of all accounts to ~/Mail/offline
+    m offline 6h --dry-run               Per-account counts and sizes, nothing saved
+    m u offline 2d                       One account (several: m offline 2d -e u,g)
     m otp                                Passcode from the newest code mail (g, gv, u; last 15 min), copied
     m gv otp --within 600                Same, gv only, last 600 s (also 90s, 10m, 2h)
     m gv otp --wait                      Wait for a NEW code (2 min, or --wait=SECS), copy it, beep
@@ -2899,6 +2904,10 @@ while (( i < ${#args[@]} )); do
             echo "Examples: --after '5m', --after 'tomorrow 9am', --after '2024-05-24 14:30'" >&2
             exit 1
         fi
+    elif [[ "$arg" == "-e" && "$action" == "offline" && "${args[i+1]:-}" == *,* ]]; then
+        # `m offline 6h -e u,g`: several accounts, so no single account to set.
+        i=$((i + 1))
+        rest+=(--only "${args[i]}")
     elif [[ "$arg" == "-e" ]]; then
         # -e <alias>: explicit account selection (mutt-style; mlook emits
         # `m send addr -e u`). Must be consumed HERE, before the
@@ -4725,6 +4734,13 @@ case "$action" in
         # Render one PDF per selected message into /tmp/spool/pdf/. The backend
         # does all index/range parsing and fan-out (e.g. `m 1-4,5 pdf`).
         exec gmail-api-rw "${gmail_acct[@]+"${gmail_acct[@]}"}" "${scope_qargs[@]+"${scope_qargs[@]}"}" "$action" "${rest[@]+"${rest[@]}"}"
+        ;;
+    offline)
+        # Read-only copy of recent mail to $M_OFFLINE_ROOT (default
+        # ~/Mail/offline). No account word means every account. --dry-run is
+        # consumed at top level, so re-inject it.
+        (( dry_run )) && rest+=("--dry-run")
+        exec gmail-api-rw "${gmail_acct[@]+"${gmail_acct[@]}"}" "$action" "${rest[@]+"${rest[@]}"}"
         ;;
     filters)
         # List the account's Gmail filters, or `filters rm N` to delete one
