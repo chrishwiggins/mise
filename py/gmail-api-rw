@@ -224,7 +224,7 @@ def check_dependencies():
         errors.append("OAuth helper module missing: google_auth.py")
         errors.append("  This should be in the same directory as gmail-api-rw")
     except Exception:
-        # OAuth not set up yet, that's fine - user can run setup_google_auth.py
+        # OAuth not set up yet, that's fine - the first read opens the browser
         pass
 
     if errors:
@@ -233,7 +233,7 @@ def check_dependencies():
         for error in errors:
             print(f"  {error}", file=sys.stderr)
         print(file=sys.stderr)
-        print("Fix the above issues. For OAuth setup, run 'python3 ~/mise/py/setup_google_auth.py <email>'", file=sys.stderr)
+        print("Fix the above issues. For OAuth setup, run 'gmails -e <account> -n 1' in a terminal", file=sys.stderr)
         return False
 
     return True
@@ -1509,8 +1509,12 @@ def _authenticated_service(args, scope, email_override=None, handle_show_account
         print(f"   Token is for:  {actual_email}", file=sys.stderr)
         print(f"", file=sys.stderr)
         print(f"   This prevents operations on the wrong account (e.g., Lake vs Columbia).", file=sys.stderr)
-        print(f"   To fix: re-authenticate the requested account", file=sys.stderr)
-        print(f"   Run: python3 ~/mise/py/setup_google_auth.py {login_hint}", file=sys.stderr)
+        token_file = _TOKEN_DIR / f"{token_name or scope}.pickle"
+        print(f"   To fix, set this token aside, read once in a terminal, and sign in",
+              file=sys.stderr)
+        print(f"   as {login_hint} when the browser opens:", file=sys.stderr)
+        print(f"   mv {token_file} {token_file}.wrong-account", file=sys.stderr)
+        print(f"   gmails -e {login_hint} -n 1", file=sys.stderr)
         # A stale cache entry could in principle be wrong; clear it so the next
         # call re-verifies from scratch rather than trusting a bad mapping.
         _store_verified_email(token_name, actual_email, scope)
