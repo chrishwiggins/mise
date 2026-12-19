@@ -4625,11 +4625,11 @@ def _otp_seen_path():
     return Path(base) / "m" / "otp-seen.tsv"
 
 
-def _otp_seen_before(code, internal_ms):
+def _otp_seen_before(code, internal_ms, record=True):
     """Epoch seconds when this exact code from this exact mail was first shown,
-    or None if it is new. Records it either way. The file holds only a hash of
-    (code, mail time), never the code. Any file error means "new": the warning
-    is a hint, and must never stop the code from printing."""
+    or None if it is new. Records it unless record is False. The file holds only
+    a hash of (code, mail time), never the code. Any file error means "new": the
+    warning is a hint, and must never stop the code from printing."""
     import hashlib
     key = hashlib.sha256(f"{code}\t{internal_ms}".encode()).hexdigest()[:16]
     path = _otp_seen_path()
@@ -4639,7 +4639,7 @@ def _otp_seen_before(code, internal_ms):
     except OSError:
         pass
     first = next((float(t) for k, t in rows if k == key), None)
-    if first is None:
+    if first is None and record:
         rows.append([key, str(int(time.time()))])
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -4799,6 +4799,56 @@ def do_otp_newest(args, account_emails, within_s, copy_clip=True):
     print(f"🛑 no passcode found in {len(found)} candidate message(s) ({scope}).",
           file=sys.stderr)
     sys.exit(1)
+
+
+_OTP_WAIT_S = 120        # --wait with no value gives up after this long
+_OTP_WAIT_GRACE_S = 30   # --wait also takes an unseen code this recent
+_OTP_WAIT_POLL_S = 2
+
+
+def _otp_sound(name):
+    import subprocess
+    try:
+        subprocess.Popen(["/usr/bin/afplay", f"/System/Library/Sounds/{name}.aiff"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+
+
+def do_otp_wait(args, account_emails, timeout_s, grace_s, copy_clip=True):
+    """otp --wait: poll until a code not shown before arrives, then emit and beep.
+
+    Exit 3 on timeout (silent), 1 with an error sound when no account opens.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    start = time.time()
+    cutoff_ms = (start - grace_s) * 1000
+    slugs = ",".join(_otp_slug_for_email(e) for e in account_emails)
+    print(f"waiting up to {_otp_window_label(timeout_s)} for a new code ({slugs})",
+          file=sys.stderr, flush=True)
+    while True:
+        with ThreadPoolExecutor(max_workers=max(1, len(account_emails))) as pool:
+            results = list(pool.map(lambda e: _otp_scan_account(args, e, cutoff_ms),
+                                    account_emails))
+        if all(rows is None for rows in results):
+            print(f"🛑 could not open {slugs}.", file=sys.stderr)
+            _otp_sound("Basso")
+            sys.exit(1)
+        found = sorted((row for rows in results for row in rows or []),
+                       key=lambda t: t[0], reverse=True)
+        for internal_ms, raw, login_hint in found:
+            result, _ = _otp_extract(raw)
+            if result.code and _otp_seen_before(result.code, internal_ms,
+                                                record=False) is None:
+                status = _otp_emit(result, raw, internal_ms, login_hint, copy_clip)
+                _otp_sound("Glass")
+                sys.exit(status)
+        if time.time() - start + _OTP_WAIT_POLL_S > timeout_s:
+            print(f"🛑 no new code within {_otp_window_label(timeout_s)}.",
+                  file=sys.stderr)
+            sys.exit(3)
+        time.sleep(_OTP_WAIT_POLL_S)
 
 
 def _otp_corpus_name(raw, directory):
@@ -6603,9 +6653,19 @@ def main():
         # shared parser (which does not know them). -w is --web elsewhere.
         # --within: bare number = seconds; 90s, 10m, 2h also accepted.
         mode_rest = [a for a in rest if a != mode]
-        within, copy_clip, kept = _OTP_DEFAULT_WITHIN_S, True, []
+        # --wait[=SECS]: block until a new code arrives; --within is then how far
+        # back an unseen code may be (default _OTP_WAIT_GRACE_S).
+        within, copy_clip, kept, wait_s = None, True, [], None
         it = iter(mode_rest)
         for a in it:
+            if a == "--wait" or a.startswith("--wait="):
+                wait_s = (_OTP_WAIT_S if a == "--wait"
+                          else _otp_window_seconds(a.split("=", 1)[1]))
+                if not wait_s:
+                    print(f"🛑 {a}: want --wait, or --wait=SECS (also 90s, 10m).",
+                          file=sys.stderr)
+                    sys.exit(2)
+                continue
             if a == "--within" or a.startswith("--within="):
                 val = a.split("=", 1)[1] if "=" in a else next(it, "")
                 within = _otp_window_seconds(val)
@@ -6619,10 +6679,17 @@ def main():
                 kept.append(a)
         indices, filtered_rest = collect_indices(kept)
         args = parse_list_get_args(filtered_rest)
+        if wait_s and (mode != "otp" or indices or args.query):
+            # A bare number here is most likely a timeout typed with a space.
+            print("🛑 --wait works only as `m [account] otp --wait[=SECS]`, with no "
+                  "message number or query.", file=sys.stderr)
+            sys.exit(2)
         if mode == "otp" and not indices and not args.query:
             emails = ([args.email] if args.email else
                       [e for e in map(_otp_email_for_slug, _OTP_DEFAULT_ACCOUNTS) if e])
-            do_otp_newest(args, emails, within, copy_clip)
+            if wait_s:
+                do_otp_wait(args, emails, wait_s, within or _OTP_WAIT_GRACE_S, copy_clip)
+            do_otp_newest(args, emails, within or _OTP_DEFAULT_WITHIN_S, copy_clip)
         service, login_hint = _authenticated_service(args, "gmail-readonly")
         query = args.query or "in:inbox"
         msg_index = indices[0] if indices else 1
