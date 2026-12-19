@@ -2483,6 +2483,7 @@ FLAGS
     -i, --important   Filter noisy senders from the listing (view-only; edit
                       ~/.config/m/view-filter.txt). E.g. m -i, m q 'j2' -i
     --all             Search ALL mail (adds in:anywhere: Spam and Trash too).
+                      Overrides out: m out --all is the same as m --all.
                       E.g. m --all q 'to:someone', m q 'invoice' --all
     -S [FILE]         Save message: -S FILE writes decoded text; bare -S to spool
     --raw             With -S, save original MIME bytes (base64) + attachments
@@ -3106,6 +3107,22 @@ if [[ "$raw_action_token" == "sent" ]]; then
     exit 2
 fi
 [[ "$action" == "out" ]] && action="sent"
+# --all shows all mail and overrides out (Chris, 2026-11-07): `m out --all` is
+# `m --all`, so `m out --all 3 reply` and `m u --all 3 reply` answer the same
+# third message of the one all-mail listing. Rerun without the word rather than
+# patching $action here: the parser has already split `3 reply` around `out`,
+# and only a fresh parse gives the same routing and the multi-account refusal.
+if [[ "$action" == "sent" ]] && (( all_mail_flag )); then
+    _without_out=(); _out_dropped=0
+    for _t in "${args[@]}"; do
+        if (( ! _out_dropped )) && [[ "$_t" == "out" ]]; then
+            _out_dropped=1
+            continue
+        fi
+        _without_out+=("$_t")
+    done
+    exec "$0" "${_without_out[@]}"
+fi
 
 # ========================================================================
 # § MULTI-ACCOUNT: `m h,g,cu i` fans out one command across N accounts
@@ -3439,9 +3456,10 @@ fi
 # scopes the WHOLE command. We inject `-q "<scope>"` so index resolution happens
 # against the all-mail (or spam) listing; this only changes WHICH message N
 # resolves to, not what any action does. scope_qargs stays EMPTY unless a scope
-# flag is set, so default (inbox) behavior is untouched. Deliberately NOT applied
-# to compose/send verbs (reply/reply-all/fwd/draft/sfwd/sreply/sreply-all): the
-# task is a read-scope fix and must not touch any send/compose path.
+# flag is set, so default (inbox) behavior is untouched. Compose verbs get it too
+# (2026-11-07): `m u --all` then `!! 3 reply` means the third message of that
+# listing, and leaving the scope off resolved 3 against the inbox and answered a
+# different thread. Only `draft` is exempt, since it takes no index.
 scope_qargs=()
 if (( all_mail_flag )); then
     scope_qargs=(-q "in:anywhere")
@@ -3516,7 +3534,7 @@ case "$action" in
             # point. Whole-command scope is Chris's decision: --all scopes the
             # index resolution for EVERY action path, not just listings. This only
             # changes WHICH message index N resolves to; it does not alter what any
-            # action does, and no send/compose path passes through here.
+            # action does.
             # Order mirrors the (now-removed) listing-path fold: --all first, then
             # --spam, so if BOTH are somehow given --spam ends up outermost (its
             # documented precedence). all_mail_scope_folded guards the dead late
@@ -4076,20 +4094,6 @@ case "$action" in
             action_word="$PA_ACTION_WORD"
             message_numbers=("${PA_MESSAGE_NUMBERS[@]+"${PA_MESSAGE_NUMBERS[@]}"}")
             rest=("${PA_REMAINING[@]+"${PA_REMAINING[@]}"}")
-            # --all used to be dropped here, so `m out --all` listed only
-            # in:sent (2026-11-01). Fold in:anywhere (the backend prepends
-            # in:sent, giving sent mail including trash and spam) for listing
-            # and reading. With a compose verb, refuse: N would resolve
-            # against a scope the user may not have listed, and replying to
-            # the wrong message is worse than retyping.
-            if (( all_mail_flag )); then
-                case "$action_word" in
-                    reply|reply-all|fwd|forward|draft)
-                        log_error "--all is not supported with '$action_word' from out; list with 'm out --all', then run '$action_word' without --all on a message from 'm out'"
-                        exit 2 ;;
-                esac
-                query_string="in:anywhere${query_string:+ $query_string}"
-            fi
             peek_flag=0
             save_flag=0
             save_file=""
@@ -4674,13 +4678,11 @@ case "$action" in
         if [[ "$action" == "archive" || "$action" == "trash" ]] && (( dry_run )); then
             rest+=("--dry-run")
         fi
-        # Compose/send verbs must NOT be re-scoped: the read-scope fix leaves
-        # every send/compose path exactly as it was. Read/label verbs
-        # (archive/unarchive/thread/read/unread/open/trash) DO get the --all/
-        # --spam scope so their index resolves against the same listing a bare
-        # `m u --all` shows. _sq holds scope_qargs for the latter, empty for the
-        # former (and empty whenever no scope flag was given).
-        if [[ "$action" =~ ^(reply|reply-all|fwd|sfwd|sreply|sreply-all|draft)$ ]]; then
+        # Every verb with an index gets the --all/--spam scope, compose verbs
+        # included, so N resolves against the same listing a bare `m u --all`
+        # shows. The m-level --all is consumed at top level, so this can never
+        # reach the backend as its own reply-all flag. `draft` has no index.
+        if [[ "$action" == "draft" ]]; then
             _sq=()
         else
             _sq=("${scope_qargs[@]+"${scope_qargs[@]}"}")
