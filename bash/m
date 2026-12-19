@@ -4565,6 +4565,21 @@ case "$action" in
                     fi
                 done
 
+                # Refuse a mistyped draft path, as direct_send does. Skip flag
+                # values so `-s a/b` is never read as a path. An unknown flag
+                # skips the next word too: a missed typo still fails later, and
+                # a false refusal would block a real outbound message.
+                for (( _mi=0; _mi<${#fixed_args[@]}; _mi++ )); do
+                    _ma="${fixed_args[_mi]}"
+                    case "$_ma" in
+                        -t|--text|--draft|--summary) continue ;;
+                        -*) ((_mi+=1)); continue ;;
+                    esac
+                    if _is_mistyped_path "$_ma"; then
+                        log_error "file not found: $_ma"; exit 1
+                    fi
+                done
+
                 # Refuse a -H draft whose header block has no Subject (see
                 # _header_subject_state). --draft saves are exempt.
                 if [[ " ${fixed_args[*]+${fixed_args[*]}} " != *" --draft "* ]]; then
