@@ -2215,6 +2215,7 @@ def do_list(service, count, query, account=None, sent=False, verbose=False,
                 "from": person,
                 "from_full": get_header(headers, "From") if not sent else get_header(headers, "To"),
                 "subject": get_header(headers, "Subject") or "(no subject)",
+                "snippet": html_mod.unescape(msg.get("snippet", "")),
                 "hasAttachment": att_count > 0,
                 "attachmentCount": att_count,
             })
