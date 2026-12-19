@@ -7027,6 +7027,14 @@ def main():
             else:
                 kept.append(a)
         indices, filtered_rest = collect_indices(kept)
+        # One message only. Until 2026-12-13 `m gv 2,3 otp` used indices[0]
+        # and dropped the rest without a word, exiting 0. Refuse before any
+        # account is opened.
+        if len(indices) > 1:
+            print(f"{mode} only works with a single message, got "
+                  f"{len(indices)} indices: {indices} (extra: {indices[1:]})",
+                  file=sys.stderr)
+            sys.exit(1)
         args = parse_list_get_args(filtered_rest)
         if wait_s and (mode != "otp" or indices or args.query):
             # A bare number here is most likely a timeout typed with a space.
