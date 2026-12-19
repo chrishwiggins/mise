@@ -1686,9 +1686,9 @@ def _create_combined_peek_file(peek_paths):
         f"X-Claude-Batch-Count: {len(peek_paths)}",
         f"X-Claude-Batch-Timestamp: {timestamp}",
         "",
-        "=" * 80,
+        "=" * 72,
         "BATCH PEEK: Multiple messages combined for agent analysis",
-        "=" * 80,
+        "=" * 72,
         ""
     ])
 
@@ -1722,7 +1722,7 @@ def _create_combined_peek_file(peek_paths):
                 combined_content.append(msg_bytes.decode('latin1'))
 
             # Add spacing between messages
-            combined_content.extend(["", "=" * 80, ""])
+            combined_content.extend(["", "=" * 72, ""])
 
         except Exception as e:
             combined_content.extend([
