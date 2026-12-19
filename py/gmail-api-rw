@@ -4490,6 +4490,17 @@ def parse_unsubscribe(headers, body_urls_with_anchors):
     return ranked
 
 
+def _sh_quote(text):
+    """Single-quote for sh, always with quotes. Links come from strangers."""
+    return "'" + text.replace("'", "'\"'\"'") + "'"
+
+
+def _one_line(text):
+    """Drop control characters and line breaks (for headers and comments)."""
+    return " ".join("".join(c if c.isprintable() else " "
+                            for c in str(text or "")).split())
+
+
 def _mailto_to_eml(addr_uri, sender_slug):
     """Turn a mailto: unsubscribe URI into a DRAFT .eml written to /tmp. PURE
     except for the file write; NEVER sends. Returns (eml_path, to_addr, subject).
@@ -4501,9 +4512,10 @@ def _mailto_to_eml(addr_uri, sender_slug):
     from urllib.parse import urlsplit, parse_qs, unquote
 
     parts = urlsplit(addr_uri)
-    to_addr = unquote(parts.path)
+    # One line each: %0A in the link must not add a header to the draft.
+    to_addr = _one_line(unquote(parts.path))
     qs = parse_qs(parts.query)
-    subject = qs.get("subject", ["unsubscribe"])[0] or "unsubscribe"
+    subject = _one_line(qs.get("subject", [""])[0]) or "unsubscribe"
     body = qs.get("body", [""])[0]
 
     slug = re.sub(r"[^A-Za-z0-9]+", "-", (sender_slug or "sender")).strip("-").lower()
@@ -4543,7 +4555,7 @@ def render_unsub_commands(options, sender, eml_writer=None):
                 "channel": "one-click https",
                 "label": "one-click unsubscribe (RFC 8058)",
                 "command": (f"curl -sS -X POST -d 'List-Unsubscribe=One-Click' "
-                            f"'{target}'"),
+                            f"{_sh_quote(target)}"),
                 "note": ("a 200 is NOT proof it worked; if unsure, open the URL "
                          "in a browser and confirm."),
             })
@@ -4551,7 +4563,7 @@ def render_unsub_commands(options, sender, eml_writer=None):
             rows.append({
                 "channel": "https",
                 "label": "unsubscribe link (finish in browser)",
-                "command": f"open '{target}'",
+                "command": f"open {_sh_quote(target)}",
                 "note": None,
             })
         elif ch == "mailto":
@@ -4567,11 +4579,103 @@ def render_unsub_commands(options, sender, eml_writer=None):
             rows.append({
                 "channel": "body link (unverified)",
                 "label": "unsubscribe link scraped from message body",
-                "command": f"open '{target}'",
+                "command": f"open {_sh_quote(target)}",
                 "note": ("no List-Unsubscribe header; this link came from the "
                          "body and may not be a real unsubscribe endpoint."),
             })
     return rows
+
+
+_UNSUB_SCRIPT_HEAD = r"""# Unsubscribe from several senders. Review the steps below, then run.
+ok=()
+one_click() {  # N URL
+    local code
+    code=$(curl -sS -g -o /dev/null -w '%{http_code}' --max-time 20 --proto '=https' \
+        -X POST -d 'List-Unsubscribe=One-Click' --url "$2") || true
+    case "$code" in
+        2??) echo "#$1 accepted (HTTP $code)" ;;
+        *)   echo "#$1 one-click refused (HTTP ${code:-none}); opening the page instead"
+             open "$2" || return 0 ;;
+    esac
+    ok+=("$1")
+}
+page() {  # N URL
+    if open "$2"; then echo "#$1 opened in the browser"; ok+=("$1"); fi
+}
+by_email() {  # N FILE
+    if m @ACCT@ send "$2"; then ok+=("$1"); else echo "#$1 email not sent"; fi
+}
+"""
+
+_UNSUB_SCRIPT_TAIL = r"""
+if [[ ${#ok[@]} -gt 0 ]]; then
+    echo
+    echo "Finish any browser pages first."
+    read -r -p "Trash these ${#ok[@]} message(s): ${ok[*]} ? [y/N] " answer </dev/tty || answer=
+    if [[ "$answer" == [yY]* ]]; then
+        for n in "${ok[@]}"; do
+            if [[ -n "${msgid[n]:-}" ]]; then
+                gmail-api-rw -e @EMAIL@ -q "rfc822msgid:${msgid[n]}" trash 1
+            else
+                echo "#$n has no usable Message-ID; trash it by hand"
+            fi
+        done
+    fi
+fi
+"""
+
+
+def pick_unsub_option(options):
+    """(step, target) for the best option, or None. Only web links are opened or
+    posted to; email is used only when there is no header link."""
+    for opt in options:
+        target = opt["url_or_addr"]
+        low = target.lower()
+        if opt["channel"] == "mailto":
+            return "by_email", target
+        if low.startswith("https://") and opt["one_click"]:
+            return "one_click", target
+        if low.startswith(("https://", "http://")):
+            return "page", target
+    return None
+
+
+def build_unsub_script(items, email_addr, acct, eml_writer=None):
+    """(script body, [summary line]) for several messages. PURE apart from the
+    mailto draft. NEVER fires or sends: the text is for the user to run.
+
+    items -- [{"n", "sender", "subject", "message_id", "options"}]. Every value
+    in them was written by a stranger, so each is quoted or cut to one line.
+    """
+    import re
+    eml_writer = eml_writer or _mailto_to_eml
+    labels = {"one_click": "one-click", "page": "web page", "by_email": "email"}
+    steps, lines = [], []
+    for item in items:
+        n, who = int(item["n"]), _one_line(item["sender"])
+        picked = pick_unsub_option(item["options"])
+        if picked is None:
+            lines.append(f"#{n:<3} no link    {who}")
+            steps.append(f"\n# {n}: {who}: nothing found, skipped")
+            continue
+        step, target = picked
+        label = labels[step]
+        if item["options"][0]["source"] == "body":
+            label = "body link"
+        lines.append(f"#{n:<3} {label:<10} {who}")
+        if step == "by_email":
+            target = eml_writer(target, f"{n}-{who}")[0]
+        steps.append(f"\n# {n}: {who}: {_one_line(item['subject'])}")
+        if label == "body link":
+            steps.append("# UNVERIFIED: link taken from the message text")
+        mid = (item["message_id"] or "").strip().strip("<>")
+        if re.fullmatch(r"[A-Za-z0-9.@_+=$%/~!#&*?^|{}-]+", mid):
+            steps.append(f"msgid[{n}]={_sh_quote(mid)}")
+        steps.append(f"{step} {n} {_sh_quote(target)}")
+    body = (_UNSUB_SCRIPT_HEAD.replace("@ACCT@", _sh_quote(acct))
+            + "\n".join(steps) + "\n"
+            + _UNSUB_SCRIPT_TAIL.replace("@EMAIL@", _sh_quote(email_addr)))
+    return body, lines
 
 
 # ---------------------------------------------------------------------------
@@ -4948,16 +5052,8 @@ def do_otp_add(service, index, count, query, account=None):
     print(f"Saved {path}\nLabel {label!r}; extractor {verdict}.", file=sys.stderr)
 
 
-def do_unsub(service, index, count, query, account=None):
-    """Find ONE message's unsubscribe options and PRINT the commands to run.
-
-    Reads the message at `index` (same index resolution as do_get/do_urls),
-    parses List-Unsubscribe / List-Unsubscribe-Post headers (with a body-link
-    fallback), and prints a ranked menu of options each with the exact command
-    for the user to run. This tool NEVER unsubscribes, NEVER sends mail, and
-    NEVER fires a network request beyond fetching the message itself: every
-    curl/open/`m send` line is TEXT for the user to run, not executed here.
-    """
+def _unsub_read(service, index, count, query, account=None):
+    """Fetch ONE message and return what is needed to unsubscribe from it."""
     msg_id = _resolve_message_id(service, index, count, query, account=account)
 
     raw_msg = _retry_api_call(lambda: service.users().messages().get(
@@ -4982,11 +5078,26 @@ def do_unsub(service, index, count, query, account=None):
     body_pairs = _extract_message_urls_with_anchors(raw_bytes)
 
     options = parse_unsubscribe(headers, body_pairs)
+    return {"n": index, "sender": sender, "subject": subject,
+            "message_id": msg.get("Message-ID", ""), "options": options,
+            "via_group": _is_group_unsub(headers.get("List-Unsubscribe", ""))}
+
+
+def do_unsub(service, index, count, query, account=None):
+    """Find ONE message's unsubscribe options and PRINT the commands to run.
+
+    Reads the message at `index` (same index resolution as do_get/do_urls),
+    parses List-Unsubscribe / List-Unsubscribe-Post headers (with a body-link
+    fallback), and prints a ranked menu of options each with the exact command
+    for the user to run. This tool NEVER unsubscribes, NEVER sends mail, and
+    NEVER fires a network request beyond fetching the message itself: every
+    curl/open/`m send` line is TEXT for the user to run, not executed here.
+    """
+    found = _unsub_read(service, index, count, query, account=account)
+    sender, options, via_group = found["sender"], found["options"], found["via_group"]
 
     print(f"From:    {sender}", file=sys.stderr)
-    print(f"Subject: {subject}", file=sys.stderr)
-
-    via_group = _is_group_unsub(headers.get("List-Unsubscribe", ""))
+    print(f"Subject: {found['subject']}", file=sys.stderr)
     if via_group:
         print("Via a Google Group: the group's unsubscribe is hidden (it would "
               "leave the group); these are the sender's own links.",
@@ -5009,6 +5120,31 @@ def do_unsub(service, index, count, query, account=None):
     print("Nothing was sent or fired. Run a command above yourself to act.",
           file=sys.stderr)
 
+
+def do_unsub_batch(service, indices, count, query, account=None):
+    """Several messages: one summary line each, and ONE script that unsubscribes
+    and then offers to trash them. Writes the script; NEVER runs it."""
+    import tempfile
+    email_addr = _otp_account(service, account)
+    items = [_unsub_read(service, i, count, query, account=account) for i in indices]
+    body, lines = build_unsub_script(items, email_addr, _otp_slug_for_email(email_addr))
+    for line in lines:
+        print(line, file=sys.stderr)
+    if all(pick_unsub_option(item["options"]) is None for item in items):
+        print("🛑 no unsubscribe link in any of them; no script written.", file=sys.stderr)
+        sys.exit(1)
+    cmd_put = Path(os.path.realpath(__file__)).parent.parent / "bash" / "cmd-put"
+    with tempfile.NamedTemporaryFile("w", suffix=".sh") as fh:
+        fh.write(body)
+        fh.flush()
+        # --no-receipt: the script asks y/N, which needs the terminal.
+        result = subprocess.run([str(cmd_put), "--no-receipt", "unsub", fh.name],
+                                capture_output=True, text=True)
+    if result.returncode:
+        print(f"🛑 could not write the script: {result.stderr.strip()}", file=sys.stderr)
+        sys.exit(1)
+    print("\nNothing has been done yet. Review the script, then run it:", file=sys.stderr)
+    print(result.stdout.strip().splitlines()[-1].split("run it:")[-1].strip())
 
 def do_meets(service, count, query, account=None):
     """Scan the most recently cached message list for Zoom/Meet links.
@@ -6980,9 +7116,9 @@ def main():
     elif mode == "unsub":
         # PRINT the unsubscribe options of each selected message (`unsub 3`,
         # `unsub 1,2,4-6`). Same index resolution as do_get/do_urls. Never
-        # sends, never fires a request past fetching the message. Every index
-        # gets its own menu; until 2026-12-11 only indices[0] was used and the
-        # rest were dropped without a word. A bare `unsub` means message #1.
+        # sends, never fires a request past fetching the message. One index
+        # prints its menu; several become one script to review and run. A bare
+        # `unsub` means message #1.
         mode_rest = [a for a in rest if a != mode]
         indices, filtered_rest = collect_indices(mode_rest)
         args = parse_list_get_args(filtered_rest)
@@ -6994,13 +7130,11 @@ def main():
             query = f"in:sent {query}" if query else "in:sent"
         elif not query:
             query = "in:inbox"
-        for _k, msg_index in enumerate(indices, 1):
-            if len(indices) > 1:
-                print(f"{'=' * 8} [{_k}/{len(indices)}] message #{msg_index} "
-                      f"{'=' * 8}", file=sys.stderr)
-            do_unsub(service, msg_index, args.count, query, account=login_hint)
-            if len(indices) > 1:
-                print("", file=sys.stderr)
+        indices = list(dict.fromkeys(indices))
+        if len(indices) > 1:
+            do_unsub_batch(service, indices, args.count, query, account=login_hint)
+        else:
+            do_unsub(service, indices[0], args.count, query, account=login_hint)
     elif mode in ("otp", "otp-add"):
         # otp: passcode only on stdout; otp-add: grow the labeled corpus.
         # --within SECS and --no-copy are otp's own flags, pulled out before the

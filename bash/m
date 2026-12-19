@@ -2555,7 +2555,8 @@ MESSAGE ACTIONS
     unarchive INDEX                 Un-archive: add back to inbox (indexes archived mail)
     m INDEX                         Archive message (short syntax)
     read/unread INDEX               Mark read/unread
-    unsub INDEX[,INDEX...]          Print each message's unsubscribe commands
+    unsub INDEX[,INDEX...]          One: print its unsubscribe commands. Several:
+                                    write one script to review and run
                                     (alias: unsubscribe; never sends or fires)
 
 SENT MESSAGE ACTIONS
