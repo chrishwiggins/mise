@@ -223,7 +223,12 @@ Inputs below, each between marker lines:
 
 Notes format: a specific title from the content, the date, then sections
 Decisions, Action items (owner, task, date if stated), Open questions,
-Discussion summary; leave out a section with nothing in it. Write terse
+Discussion summary; leave out a section with nothing in it. In the
+STREAM, the uppercase words ACT, TODO and NAI (next action item) are
+marks the user types for an action item, never the name of an organization or person.
+Each marks the text on its own line; followed by ^^, or alone on a line, it
+marks the lines just above it. List every marked item under Action items,
+and add no action item that comes only from PREP. Write terse
 bullets in plain language. Never invent names, dates, or numbers; when a
 name, spelling, or meaning is uncertain, add "(?)" after it and nothing else.
 Never describe the inputs: no "the stream says", no quoting the stream as
