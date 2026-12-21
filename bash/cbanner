@@ -3,17 +3,17 @@
 #
 # Usage: cbanner <text>                 - badge: big translucent text, upper right
 #        cbanner --bg <text> [color]    - background image: huge text, any color
-#        cbanner --auto                 - badge "<roster name>\npid<PID> <tty>" (SessionStart hook)
+#        cbanner --auto                 - badge "<session name>\npid<PID> <tty>" (for a SessionStart hook)
 #        cbanner clear                  - remove badge and background image
 #        cbanner -t <tty> ...           - target a pane by tty (012, ttys012, /dev/ttys012)
 #
 # \n in the text starts a new line. The target defaults to the tty of the nearest
-# ancestor process whose executable is `claude`, the same walk /dedup uses: the
-# Bash tool's shell and a hook's shell have no tty of their own. Outside Claude it
-# falls back to this shell's tty.
+# ancestor process whose executable is `claude`, since the Bash tool's shell
+# and a hook's shell have no tty of their own. Outside Claude it falls back to
+# this shell's tty.
 #
 # Both escapes are pane state, so a Claude TUI repainting does not erase them
-# (badge verified 2026-09-29 in /dedup). Badge color is an iTerm2 profile setting;
+# (badge verified 2026-09-29). Badge color is an iTerm2 profile setting;
 # no escape changes it, which is why --bg exists. iTerm2 asks the user to confirm
 # each background image file (iTerm2 escape-code docs, "Background Image").
 
