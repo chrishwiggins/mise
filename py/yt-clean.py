@@ -49,6 +49,9 @@ def download_transcript(video_id, out_template):
         "--sub-langs",
         "en-en,en-US,en-GB,en",
         "--skip-download",
+        # Captions only: do not abort when no video format is playable, which
+        # happens whenever YouTube breaks the JS challenge solver (2026-12-21).
+        "--ignore-no-formats-error",
         "-o",
         out_template,
         f"https://www.youtube.com/watch?v={video_id}",
