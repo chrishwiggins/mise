@@ -8,6 +8,18 @@
 # on and burning metered credits. On Fable the line is red-background white
 # text with the five-hour and seven-day quota actually used; on any other model
 # it is a quiet dim line, so the loud case cannot be mistaken for normal.
+#
+# On every model it also shows:
+#   7d 71% / wk 65%  weekly limit used, and the share of the week gone.
+#                    Yellow when use is ahead of the week, red above 85%.
+#   COLD 180k        the prompt cache has expired and the next message
+#                    rewrites that many tokens (shown from 100k up).
+#   window?          settings.json sets a general autoCompactWindow and
+#                    this model has no entry of its own in modelSettings.
+#
+# Each rise in the weekly percentage adds "epoch, percent, resets_at,
+# model" to $CLAUDE_METER_LOG (default ~/.claude/state/usage-meter.tsv).
+# Idle windows report old numbers, so a lower value is never logged.
 
 payload=$(cat)
 
@@ -22,6 +34,8 @@ ctx=$(jqr '.context_window.used_percentage')
 # Quota: five-hour and seven-day windows, as whole percentages.
 h5=$(jqr '.rate_limits.five_hour.used_percentage')
 d7=$(jqr '.rate_limits.seven_day.used_percentage')
+d7_reset=$(jqr '.rate_limits.seven_day.resets_at')
+now=${CLAUDE_METER_NOW:-$(/bin/date +%s)}
 pct() { [ -n "$1" ] && printf '%.0f' "$1" 2>/dev/null || printf '?'; }
 
 R=$'\033[0m'
@@ -40,11 +54,51 @@ if [ "$metered" = 1 ]; then
   line="${BANNER} FABLE - METERED ${R}"
   q=""
   [ -n "$h5" ] && q="5h $(pct "$h5")%"
-  [ -n "$d7" ] && q="${q:+$q  }7d $(pct "$d7")%"
   [ -n "$q" ] && line="$line ${WARN}${q}${R}"
 else
   line="${DIM}${model:-?}${R}"
 fi
+
+# Weekly meter. After resets_at the stored percentage is last week's.
+d7n=$(pct "$d7")
+case "$d7_reset" in ''|*[!0-9]*) d7_reset=0 ;; esac
+if [ "$d7n" != "?" ] && { [ "$d7_reset" = 0 ] || [ "$d7_reset" -gt "$now" ]; }; then
+  tone=$DIM; week=""
+  if [ "$d7_reset" != 0 ]; then
+    gone=$(( 100 - (d7_reset - now) * 100 / 604800 ))
+    [ "$gone" -lt 0 ] && gone=0
+    week=" / wk ${gone}%"
+    [ "$d7n" -gt "$gone" ] && tone=$'\033[33m'
+  fi
+  [ "$d7n" -gt 85 ] && tone=$'\033[1;31m'
+  line="$line ${tone}7d ${d7n}%${week}${R}"
+
+  log=${CLAUDE_METER_LOG:-$HOME/.claude/state/usage-meter.tsv}
+  if [ "$d7_reset" != 0 ]; then
+    top=$(/usr/bin/awk -F'\t' -v w="$d7_reset" '$3 == w && $2 + 0 > top { top = $2 + 0 } END { print top + 0 }' "$log" 2>/dev/null)
+    if [ "$d7n" -gt "${top:-0}" ]; then
+      /bin/mkdir -p "$(/usr/bin/dirname "$log")" 2>/dev/null
+      printf '%s\t%s\t%s\t%s\n' "$now" "$d7n" "$d7_reset" "$model_id" >> "$log" 2>/dev/null
+    fi
+  fi
+fi
+
+# Cold cache on a large conversation. "// empty" drops false, so ask for
+# the expiry time and compare it here.
+expires=$(jqr '.prompt_cache.expires_at')
+recache=$(jqr '.prompt_cache.recache_tokens_if_cold')
+expires=${expires%%.*}; recache=${recache%%.*}
+if [ -n "$expires" ] && [ "$expires" -le "$now" ] 2>/dev/null &&
+   [ "${recache:-0}" -ge 100000 ] 2>/dev/null; then
+  line="$line "$'\033[1;33m'"COLD $((recache / 1000))k${R}"
+fi
+
+# A new model without its own compaction entry falls back to the general one.
+settings=${CLAUDE_SETTINGS:-$HOME/.claude/settings.json}
+missing=$(/usr/bin/jq -r --arg id "${model_id%%\[*}" \
+  'if .autoCompactWindow and $id != "" and (.modelSettings[$id].autoCompactWindow | not) then "yes" else "" end' \
+  "$settings" 2>/dev/null)
+[ "$missing" = yes ] && line="$line "$'\033[33m'"window?${R}"
 
 [ -n "$dir" ] && line="$line ${DIM}${dir}${R}"
 [ -n "$ctx" ] && line="$line ${DIM}ctx $(pct "$ctx")%${R}"
