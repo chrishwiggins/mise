@@ -1,10 +1,11 @@
 # skills
 
-Claude Code skills, one folder each, holding a `SKILL.md`.
+Claude Code skills, one folder each, with a `SKILL.md` in each.
 
-Each one is a cleaned-up public copy of a skill in daily private use. The
-folder and the `name:` match the private original; living under
-`skills/` here is what marks it as the public copy.
+To install one, copy or symlink its folder into `~/.claude/skills/`. If
+its `SKILL.md` calls a script that is not in the folder, that script is
+elsewhere in this repo and must be on PATH.
 
-To install one, copy or symlink its folder into `~/.claude/skills/`. Any
-script a skill calls lives elsewhere in this repo and must be on PATH.
+`unai` needs nothing on PATH, but it has one more step after installing:
+run its `fetch.sh`, which downloads the open-source rule files it reads.
+Its `test.sh` tests its Python scripts.
