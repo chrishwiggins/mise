@@ -1989,9 +1989,15 @@ def edit_headers_and_body(initial_headers, body_template, current_account, max_r
             ".eml", header_block + "\n" + body_template)
 
         try:
-            # For vim/nvim/vi, go to line 16 and start in insert mode (body area)
+            # For vim/nvim/vi, start in insert mode two lines below the last
+            # header (past the blank separator). The comment block above the
+            # headers grows with the number of accounts, so a fixed line
+            # number (it was +16) lands inside the comments. header_block
+            # ends in a newline, so its count is the last header's line.
             if "vim" in editor.lower() or "vi" in editor.lower():
-                subprocess.call([editor, "+16", "+startinsert", tmpfile])
+                body_line = header_block.count("\n") + 2
+                subprocess.call([editor, f"+{body_line}", "+startinsert",
+                                 tmpfile])
             else:
                 subprocess.call([editor, tmpfile])
             edited = Path(tmpfile).read_text()
