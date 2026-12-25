@@ -527,6 +527,7 @@ def apply_default(args):
 
 def apply_restore(args):
     """Restore settings from saved state."""
+    dry = getattr(args, "dry_run", False)
     state = load_state()
     nosleep_active = nosleep_pid() is not None
     if not state and not nosleep_active:
@@ -537,45 +538,76 @@ def apply_restore(args):
     results, report = make_reporter()
 
     if nosleep_active:
-        release_nosleep()
+        if not dry:
+            release_nosleep()
         report("nosleep", True, "caffeinate killed")
 
     if not state:
         print("\n".join(results))
-        print()
+        print("\n  (dry run - no changes made)\n" if dry else "")
         return
 
     if state.get("brightness") is not None:
-        ok = set_brightness(state["brightness"])
+        ok = can_brightness() if dry else set_brightness(state["brightness"])
         report("brightness", ok, f"{int(state['brightness']*100)}%")
     else:
         report("brightness", False, "no saved value")
 
     if state.get("dark_mode") is not None:
-        set_dark_mode(state["dark_mode"])
+        if not dry:
+            set_dark_mode(state["dark_mode"])
         report("dark mode", True, "on" if state["dark_mode"] else "off")
 
     if state.get("bluetooth") is not None:
-        ok = set_bluetooth(state["bluetooth"])
+        ok = has("blueutil") if dry else set_bluetooth(state["bluetooth"])
         report("bluetooth", ok, "on" if state["bluetooth"] else "off")
 
     if state.get("wifi") is not None:
-        set_wifi(state["wifi"])
+        if not dry:
+            set_wifi(state["wifi"])
         report("wifi", True, "on" if state["wifi"] else "off")
 
     if state.get("displaysleep"):
-        ok = all([set_pmset("displaysleep", state["displaysleep"]),
-                  set_pmset("sleep", state.get("sleep", "10")),
-                  set_pmset("powernap", state.get("powernap", "1"))])
-        report("pmset", ok, "restored" if ok else "failed (sudo denied or timed out)")
+        vals = (state["displaysleep"], state.get("sleep", "10"),
+                state.get("powernap", "1"))
+        ok = dry or all([set_pmset("displaysleep", vals[0]),
+                         set_pmset("sleep", vals[1]),
+                         set_pmset("powernap", vals[2])])
+        report("pmset", ok,
+               "display sleep %sm, system sleep %sm, powernap %s" % vals
+               if ok else "failed (sudo denied or timed out)")
 
     rt = bool(state.get("reduce_transparency", False))
-    set_reduce_transparency(rt)
+    if not dry:
+        set_reduce_transparency(rt)
     report("reduce transparency", True, "on" if rt else "off")
 
     print("\n".join(results))
+    if dry:
+        print("\n  (dry run - no changes made)\n")
+        return
     STATE_FILE.unlink(missing_ok=True)
     print(f"\n  state file removed\n")
+
+
+def apply_low_power_mode(args):
+    """Turn macOS Low Power Mode on or off, on battery and AC alike.
+
+    Changes nothing else. pmset can exit 0 without taking effect, so the
+    setting is read back. Exits 1 if it did not change.
+    """
+    want = "1" if args.low_power_mode == "on" else "0"
+    now = get_pmset_val("lowpowermode")
+    print(tint("power --low-power-mode", 1) + f" {args.low_power_mode}\n")
+    if args.dry_run:
+        print(f"  (dry run) would run: sudo pmset -a lowpowermode {want}"
+              f"  (now {now})\n")
+        return
+    run(["pmset", "-a", "lowpowermode", want], sudo=True)
+    if get_pmset_val("lowpowermode") != want:
+        print("  failed (sudo denied or timed out, or not supported on this Mac)\n")
+        sys.exit(1)
+    print(f"  Low Power Mode is {args.low_power_mode}\n")
 
 
 def show_status(args):
@@ -605,7 +637,7 @@ def show_status(args):
 
     print(f"  transparency: {'reduced' if get_reduce_transparency() else 'normal'}")
 
-    for key in ("displaysleep", "sleep", "powernap"):
+    for key in ("displaysleep", "sleep", "powernap", "lowpowermode"):
         val = get_pmset_val(key)
         if val:
             print(f"  {key:14s}{val}")
@@ -712,6 +744,7 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""\
 examples:
+  power                     same as power --low
   power --low               apply low-power profile
   power --default           apply Apple factory default settings
   power --status            show battery and power state
@@ -724,12 +757,14 @@ examples:
   power -c -b 0.1           compute mode with very dim screen
   power --nosleep           keep system awake, change nothing else (no sudo)
   power --nosleep --for 90  keep awake for 90 minutes, then auto-release
+  power --low-power-mode off  turn macOS Low Power Mode off (sudo)
 """,
     )
 
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("-l", "--low", action="store_true",
-                      help="apply low-power profile (dim, bluetooth off, dark mode, etc.)")
+                      help="apply low-power profile (dim, bluetooth off, dark mode, etc.); "
+                           "the default when no mode is given")
     mode.add_argument("-s", "--status", action="store_true",
                       help="show current battery/power status")
     mode.add_argument("-r", "--restore", action="store_true",
@@ -740,6 +775,8 @@ examples:
                       help="keep system awake via caffeinate (no sudo, no other changes)")
     mode.add_argument("-d", "--default", action="store_true",
                       help="apply Apple factory default settings")
+    mode.add_argument("--low-power-mode", choices=["on", "off"],
+                      help="turn macOS Low Power Mode on or off; changes nothing else (sudo)")
 
     p.add_argument("-b", "--brightness", type=float, default=0.3,
                    metavar="VAL", help="target brightness 0.0-1.0 (default: 0.3)")
@@ -773,6 +810,11 @@ examples:
 
     args = p.parse_args()
 
+    # No mode flag means the low-power profile, so bare `power` is `power --low`.
+    if not (args.compute or args.nosleep or args.status or args.restore
+            or args.default or args.low_power_mode):
+        args.low = True
+
     if args.low:
         if args.dry_run:
             print(tint("power --dry-run", 1) + " (no changes will be made)\n")
@@ -787,10 +829,10 @@ examples:
         show_status(args)
     elif args.restore:
         apply_restore(args)
-    elif getattr(args, "default", False):
+    elif args.default:
         apply_default(args)
-    else:
-        p.print_help()
+    elif args.low_power_mode:
+        apply_low_power_mode(args)
 
 
 if __name__ == "__main__":
