@@ -139,10 +139,17 @@ if sent_backup and file_exists(sent_backup):
 
 # Main merging operation
 print("merging...")
+# Name the interpreter: email_merger imports a module that newer python3
+# installs may lack, and its own first line takes whichever is first on PATH.
 stdout, stderr = execute_command(
-    f"~/gd/aux/email_merger/email_merger -d -o mergedir {body} mdata.tsv"
+    f"/usr/bin/python3 ~/gd/aux/email_merger/email_merger -d -o mergedir {body} mdata.tsv"
 )
 print(stdout)
+if stderr:
+    print(stderr, file=sys.stderr)
+if not any(os.path.isfile(os.path.join("mergedir", f)) for f in os.listdir("mergedir")):
+    print("Error: no emails were built. MERGE FAIL", file=sys.stderr)
+    sys.exit(1)
 print("...merged")
 
 # Move the processed data file to /tmp directory, overwriting if it exists
